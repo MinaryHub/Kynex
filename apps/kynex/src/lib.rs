@@ -45,6 +45,7 @@ mod edges;
 mod floor;
 mod import;
 mod library;
+mod mcp;
 mod mqtt;
 mod mtconnect;
 mod paths;
@@ -66,6 +67,7 @@ kynex                                   (KYNEX on its own, in the browser)
 kynex view [--port 8090] [--lan] [--open] [--project FILE]
 kynex view ADDRESS|--kreate [--key KEY] [--name NAME] [--port 8090] [--lan] [--open] [--project FILE]
 kynex view --file FILE.kreate [--port 8090] [--lan] [--open] [--project FILE]
+kynex mcp [--url http://127.0.0.1:8090] [--key CODE] [--http ADDR] [--allow-unsafe]
 kynex compare [--project FILE] [--file FILE.kreate] [--hours 1] [--reps 1] [--json]
 kynex link [ADDRESS] [--key KEY] [--name NAME] [--json]
 kynex inspect FILE.kreate [--json]
@@ -77,6 +79,7 @@ pub fn cli() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("view") => view::run(args.collect()),
+        Some("mcp") => mcp::run(args.collect()),
         Some("bench") => bench::run(args.collect()),
         Some("compare") => scenario::run(args.collect()),
         Some("link") => link(args.collect()),

@@ -617,6 +617,18 @@ the state again. With Claude, a request its safeguards decline goes to a
 fallback model (`fallbacks: "default"`), and the conversation so far is
 read from the prompt cache on each round.
 
+**MCP 서버 (`kynex mcp`).** External MCP clients (Claude Desktop, Cursor,
+Claude Code, etc.) can drive a running KYNEX instance over stdio JSON-RPC 2.0
+(`kynex mcp --url http://127.0.0.1:8090`) or Streamable HTTP
+(`kynex mcp --http 127.0.0.1:8091 --url http://127.0.0.1:8090`). It exposes
+7 live resources (`kynex://health`, `kynex://state/{cell,library,timeline,contacts,programs,scenarios}`)
+and 16 tools (`kynex_health`, `get_state`, `list_templates`, `place_equipment`,
+`move_equipment`, `set_equipment_params`, `remove_equipment`, `set_flow_role`,
+`link_flow`, `set_rework_route`, `run_flow`, `set_speed`, `get_contacts`,
+`get_timeline`, `compare_scenarios`, `kynex_op`). Sensitive ops (PLC linking,
+AI keys, LAN share, project switching) are blocked by default unless
+`--allow-unsafe` is passed.
+
 **예제 (demos).** Under the projects, the panel lists the demo projects
 that come with KYNEX, built into it (`apps/kynex/demos`, `demos.rs`), so
 every build and installer has them: 성능 데모 공장, 공장 내부 전시, 대규모

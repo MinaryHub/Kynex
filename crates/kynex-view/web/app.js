@@ -1741,8 +1741,9 @@ canvas.addEventListener(
       linkDrag = { uids: [marker.tip.from], object: marker.tip.from, rewire: marker.tip, x: e.clientX, y: e.clientY, from: marker.a.clone(), moved: false };
       return;
     }
-    // In link mode, an AMR stop's number: a lane from it, dragged.
-    if (marker?.stop != null && cellPanel.linking()) {
+    // In link mode, an AMR stop's number: a lane from it, dragged — unless
+    // the pointer is on the selected stop's gizmo arrows/rings.
+    if (marker?.stop != null && cellPanel.linking() && !libraryPanel.gizmoAxis()) {
       const at = cellPanel.componentOf(marker.stop)?.stop_at;
       e.stopImmediatePropagation();
       e.preventDefault();
@@ -1854,7 +1855,7 @@ canvas.addEventListener('pointermove', (e) => {
     });
   }
   const linking = cellPanel.linking();
-  canvas.style.cursor = over?.handle || over?.robot != null || (linking && (over?.tip || over?.stop != null)) ? 'grab' : over?.link || over?.badge || over?.tip ? 'pointer' : linking ? 'crosshair' : '';
+  canvas.style.cursor = over?.handle || over?.robot != null || (linking && (over?.tip || over?.stop != null)) ? 'grab' : over?.link || over?.badge || over?.tip || over?.stop != null ? 'pointer' : linking ? 'crosshair' : '';
   const from = cellPanel.linking() ? cellPanel.linkingFrom() : null;
   if (from) previewLink(from.object, new THREE.Vector3(from.at[0], from.at[1], from.at[2] + 0.45), e.clientX, e.clientY);
   else if (linkLine.visible) previewLink(null);
@@ -1876,7 +1877,7 @@ window.addEventListener('pointerup', (e) => {
   canvas.style.cursor = '';
   // A lane from a stop, let go on another stop (its number or itself).
   if (drag.lane) {
-    if (!drag.moved) return;
+    if (!drag.moved) return select(drag.object);
     const onto = markerAt(e.clientX, e.clientY)?.stop ?? cellPanel.stopOfUids(chainOf(partAt(e.clientX, e.clientY)?.uid ?? ''));
     if (onto == null || onto === drag.object) return toast(t('다른 AMR 정지 위치(번호표)에 놓으세요'));
     cellPanel.dragLane(drag.object, onto);
@@ -2008,6 +2009,10 @@ function sceneMenu(x, y) {
   // A robot's sign, or the robot itself: its menu, before the arrows that
   // run over it.
   if (marker?.robot != null) return showMenu(x, y, cellPanel.robotMenu(marker.robot));
+  if (marker?.stop != null) {
+    const entries = cellPanel.equipmentMenu([marker.stop], libraryPanel.itemOf(marker.stop)?.root ?? null);
+    if (entries) return showMenu(x, y, entries);
+  }
   if (marker?.badge) return showMenu(x, y, cellPanel.badgeMenu(marker.badge));
   if (marker?.tip) return showMenu(x, y, cellPanel.linkMenu(marker.tip));
   if (marker?.lane) return showMenu(x, y, cellPanel.laneMenu(marker.lane));
@@ -2142,9 +2147,15 @@ canvas.addEventListener('pointerup', (e) => {
     if (hit || markerAt(e.clientX, e.clientY)) refuseWhileRunning();
     return;
   }
-  // An arrow of the flow: chosen, to undo with Delete.
+  // An AMR stop badge, flow arrow, or lane: chosen directly on click.
   if (!view.measure && !cellPanel.picking()) {
     const marker = markerAt(e.clientX, e.clientY);
+    if (marker?.stop != null && !cellPanel.linking()) {
+      cellPanel.chooseLink(null);
+      if (cellPanel.chosenLane) cellPanel.chooseLane(null);
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return toggleGroup(marker.stop);
+      return select(marker.stop);
+    }
     if (marker?.link) return cellPanel.chooseLink(marker.link);
     cellPanel.chooseLink(null);
     if (marker?.lane) return cellPanel.chooseLane(marker.lane);

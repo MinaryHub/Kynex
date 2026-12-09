@@ -2354,9 +2354,10 @@ pub(crate) fn open_browser(url: &str) {
 /// fields over what it had, text only and not over-long; an empty one
 /// taken away.
 fn merge_settings(kept: &mut Value, set: &serde_json::Map<String, Value>) {
+    const PROVIDERS: [&str; 4] = ["claude", "openai", "gemini", "exaone"];
     for (k, v) in set {
         match v {
-            Value::Object(fields) if ["claude", "openai", "gemini"].contains(&k.as_str()) => {
+            Value::Object(fields) if PROVIDERS.contains(&k.as_str()) => {
                 if !kept[k].is_object() {
                     kept[k] = serde_json::json!({});
                 }
@@ -2374,9 +2375,7 @@ fn merge_settings(kept: &mut Value, set: &serde_json::Map<String, Value>) {
                     }
                 }
             }
-            Value::String(p)
-                if k == "provider" && ["claude", "openai", "gemini"].contains(&p.as_str()) =>
-            {
+            Value::String(p) if k == "provider" && PROVIDERS.contains(&p.as_str()) => {
                 kept["provider"] = v.clone();
             }
             _ => {}
@@ -2843,9 +2842,10 @@ mod tests {
         let mut kept =
             json!({"openai": {"key": "old", "model": "gpt-5", "url": "http://localhost:11434/v1"}});
         let set = json!({
-            "provider": "gemini",
+            "provider": "exaone",
             "claude": {"key": "  sk-1  ", "model": "claude-opus-5-5", "url": " https://llm.corp.local ", "other": "x"},
             "openai": {"key": "", "url": ""},
+            "exaone": {"key": "  ex-key  ", "model": " k-exaone_v2.5 ", "url": " https://api.exaone.ai/v1 "},
             "elsewhere": {"key": "y"},
             "gemini": {"key": 5},
         });
@@ -2853,15 +2853,16 @@ mod tests {
         assert_eq!(
             kept,
             json!({
-                "provider": "gemini",
+                "provider": "exaone",
                 "claude": {"key": "sk-1", "model": "claude-opus-5-5", "url": "https://llm.corp.local"},
                 "openai": {"model": "gpt-5"},
+                "exaone": {"key": "ex-key", "model": "k-exaone_v2.5", "url": "https://api.exaone.ai/v1"},
                 "gemini": {},
             })
         );
         let wrong = json!({"provider": "nobody"});
         merge_settings(&mut kept, wrong.as_object().unwrap());
-        assert_eq!(kept["provider"], "gemini");
+        assert_eq!(kept["provider"], "exaone");
     }
 
     /// Another device the viewer is shared with neither reads the user's

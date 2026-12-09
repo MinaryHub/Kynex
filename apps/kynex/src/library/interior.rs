@@ -35,6 +35,8 @@ pub const KEYS: &[&str] = &[
     "control_panel",
     "dust_collector",
     "welding_machine",
+    "metal_3d_printer",
+    "laser_cutter",
 ];
 
 /// What a floor zone is, by number: its floor and its lines.
@@ -289,6 +291,8 @@ pub(super) fn build(doc: &mut Document, item: &Item) {
         "control_panel" => control_panel(doc, &p, item, m),
         "dust_collector" => dust_collector(doc, &p, m),
         "welding_machine" => welder(doc, &p, m),
+        "metal_3d_printer" => metal_3d_printer(doc, &p, item, m),
+        "laser_cutter" => laser_cutter(doc, &p, item, m),
         _ => {}
     }
 }
@@ -2057,6 +2061,617 @@ fn welder(doc: &mut Document, p: &Paint, m: Option<ObjectId>) {
     );
 }
 
+/// An industrial LPBF/DMLS metal 3D printer, `width` × `depth` × `height` m,
+/// its front facing −Y: enclosed build chamber with laser-safe viewport and
+/// internal build plate on the left, powder-filtration / inert-gas cabinet on
+/// the right, upper laser optics hood, HMI arm console, and status stack light.
+fn metal_3d_printer(doc: &mut Document, p: &Paint, item: &Item, m: Option<ObjectId>) {
+    let (w, d, h) = (
+        item.param("width"),
+        item.param("depth"),
+        item.param("height"),
+    );
+    let plinth = 0.12;
+    let body_h = (h - plinth - 0.22).max(1.2);
+    let cw = w * 0.62;
+    let sw = w - cw;
+    let cx = -w / 2.0 + cw / 2.0;
+    let sx = w / 2.0 - sw / 2.0;
+
+    // Base plinth across the full footprint, standing flush on z = 0.
+    block(
+        doc,
+        "plinth",
+        [w, d, plinth],
+        [0.0, 0.0, plinth / 2.0],
+        p.dark,
+        m,
+    );
+
+    // Main build-chamber enclosure (left) and filtration/powder bay (right).
+    let body_z = plinth + body_h / 2.0;
+    block(
+        doc,
+        "chamber_body",
+        [cw - 0.02, d, body_h],
+        [cx, 0.0, body_z],
+        p.panel,
+        m,
+    );
+    block(
+        doc,
+        "filter_cabinet",
+        [sw - 0.02, d * 0.94, body_h * 0.96],
+        [sx, d * 0.03, plinth + body_h * 0.48],
+        p.machine,
+        m,
+    );
+
+    // Top laser optics & galvo scanner hood over the build chamber.
+    let hood_h = (h - plinth - body_h).max(0.18);
+    let hood_z = plinth + body_h + hood_h / 2.0;
+    block(
+        doc,
+        "optics_hood",
+        [cw * 0.94, d * 0.88, hood_h],
+        [cx, 0.0, hood_z],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "accent_band",
+        [w - 0.02, 0.02, 0.08],
+        [0.0, -d / 2.0 - 0.005, plinth + body_h - 0.07],
+        p.blue,
+        m,
+    );
+
+    // Front build-chamber door with laser-safe viewing window and handle.
+    let door_w = (cw * 0.72).min(cw - 0.24);
+    let door_h = (body_h * 0.56).min(1.1);
+    let door_z = plinth + body_h * 0.46;
+    block(
+        doc,
+        "chamber_door_frame",
+        [door_w + 0.06, 0.03, door_h + 0.06],
+        [cx, -d / 2.0 - 0.01, door_z],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "chamber_door",
+        [door_w, 0.035, door_h],
+        [cx, -d / 2.0 - 0.015, door_z],
+        p.machine,
+        m,
+    );
+    // Laser-safe viewing port (orange laser shield border + tinted glass).
+    let win_w = (door_w * 0.62).max(0.28);
+    let win_h = (door_h * 0.48).max(0.24);
+    let win_z = door_z + door_h * 0.1;
+    block(
+        doc,
+        "window_bezel",
+        [win_w + 0.05, 0.02, win_h + 0.05],
+        [cx, -d / 2.0 - 0.032, win_z],
+        p.orange,
+        m,
+    );
+    block(
+        doc,
+        "window_glass",
+        [win_w, 0.024, win_h],
+        [cx, -d / 2.0 - 0.036, win_z],
+        p.glass,
+        m,
+    );
+    // Build plate & sintered metal part silhouette behind the lower window band.
+    block(
+        doc,
+        "build_plate_hint",
+        [win_w * 0.72, 0.012, 0.04],
+        [cx, -d / 2.0 - 0.042, win_z - win_h * 0.34],
+        p.steel,
+        m,
+    );
+    // Heavy vertical door handle on the right side of the chamber door.
+    block(
+        doc,
+        "door_handle",
+        [0.03, 0.05, door_h * 0.34],
+        [cx + door_w / 2.0 - 0.06, -d / 2.0 - 0.055, door_z],
+        p.steel,
+        m,
+    );
+    // Laser hazard placard on the upper door trim.
+    block(
+        doc,
+        "laser_warning",
+        [0.14, 0.012, 0.09],
+        [
+            cx - door_w / 2.0 + 0.1,
+            -d / 2.0 - 0.032,
+            door_z + door_h / 2.0 - 0.08,
+        ],
+        p.yellow,
+        m,
+    );
+    // Lower powder-collector drawer beneath the build chamber.
+    let drawer_h = (door_z - door_h / 2.0 - plinth - 0.08).max(0.18);
+    block(
+        doc,
+        "powder_drawer",
+        [door_w, 0.03, drawer_h],
+        [cx, -d / 2.0 - 0.015, plinth + 0.04 + drawer_h / 2.0],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "powder_drawer_handle",
+        [door_w * 0.36, 0.04, 0.025],
+        [cx, -d / 2.0 - 0.04, plinth + 0.04 + drawer_h * 0.72],
+        p.steel,
+        m,
+    );
+
+    // Side inert-gas / powder filtration cylinders, vents and recirculation duct.
+    let cyl_r = (sw * 0.16).clamp(0.08, 0.14);
+    let cyl_h = (body_h * 0.56).min(1.1);
+    for (k, dy) in [-d * 0.18, d * 0.18].into_iter().enumerate() {
+        post(
+            doc,
+            &format!("filter_vessel_{k}"),
+            cyl_r,
+            cyl_h,
+            [sx + sw * 0.18, dy, plinth + 0.15 + cyl_h / 2.0],
+            p.steel,
+            m,
+        );
+    }
+    for k in 0..4 {
+        block(
+            doc,
+            &format!("vent_{k}"),
+            [sw * 0.62, 0.02, 0.04],
+            [sx, -d * 0.44 - 0.01, plinth + 0.25 + k as f64 * 0.08],
+            p.dark,
+            m,
+        );
+    }
+    bar(
+        doc,
+        "gas_duct",
+        0.055,
+        (sx - cx).abs(),
+        [(cx + sx) / 2.0, 0.0, plinth + body_h + hood_h * 0.45],
+        true,
+        p.steel,
+        m,
+    );
+
+    // Front-right operator HMI touchscreen console on swivel arm.
+    let hmi_x = sx - sw * 0.08;
+    let hmi_y = -d / 2.0 - 0.14;
+    let hmi_z = (plinth + body_h * 0.62).clamp(1.25, 1.65);
+    block(
+        doc,
+        "hmi_arm",
+        [0.05, 0.18, 0.05],
+        [hmi_x, hmi_y + 0.09, hmi_z],
+        p.steel,
+        m,
+    );
+    block(
+        doc,
+        "hmi_box",
+        [0.42, 0.08, 0.44],
+        [hmi_x, hmi_y, hmi_z],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "hmi_screen",
+        [0.34, 0.015, 0.24],
+        [hmi_x, hmi_y - 0.042, hmi_z + 0.06],
+        p.screen,
+        m,
+    );
+    post(
+        doc,
+        "e_stop",
+        0.024,
+        0.03,
+        [hmi_x + 0.12, hmi_y - 0.05, hmi_z - 0.14],
+        p.red,
+        m,
+    );
+    post(
+        doc,
+        "start_btn",
+        0.018,
+        0.02,
+        [hmi_x - 0.10, hmi_y - 0.045, hmi_z - 0.14],
+        p.green,
+        m,
+    );
+
+    // Status stack light tower on top corner.
+    let light_x = cx - cw * 0.36;
+    let light_y = -d * 0.32;
+    let tower_base = plinth + body_h + hood_h;
+    post(
+        doc,
+        "tower_pole",
+        0.018,
+        0.22,
+        [light_x, light_y, tower_base + 0.11],
+        p.steel,
+        m,
+    );
+    for (k, col) in [p.green, p.yellow, p.red].into_iter().enumerate() {
+        post(
+            doc,
+            &format!("tower_lamp_{k}"),
+            0.034,
+            0.055,
+            [light_x, light_y, tower_base + 0.24 + k as f64 * 0.058],
+            col,
+            m,
+        );
+    }
+}
+
+/// A large enclosed industrial fiber laser cutting machine with automatic
+/// dual-pallet shuttle changer, `length` × `width` × `height` m, its front
+/// facing −Y: fiber laser resonator & chiller tower on the left, Class-1
+/// enclosed cutting cabin in the middle with wide laser-safe viewing windows
+/// and operator CNC console, and open shuttle loading table on the right.
+fn laser_cutter(doc: &mut Document, p: &Paint, item: &Item, m: Option<ObjectId>) {
+    let (l, w, h) = (
+        item.param("length"),
+        item.param("width"),
+        item.param("height"),
+    );
+    let plinth = 0.16;
+    let res_l = (l * 0.14).clamp(0.8, 1.8);
+    let cabin_l = l * 0.45;
+    let shuttle_l = (l - res_l - cabin_l).max(1.8);
+
+    let res_x = -l / 2.0 + res_l / 2.0;
+    let cabin_x = -l / 2.0 + res_l + cabin_l / 2.0;
+    let shuttle_x = l / 2.0 - shuttle_l / 2.0;
+
+    // 1) Left fiber laser resonator & chiller cabinet.
+    let res_h = (h * 0.88).min(h - 0.15);
+    let res_w = w * 0.86;
+    block(
+        doc,
+        "resonator_base",
+        [res_l, res_w, plinth],
+        [res_x, 0.0, plinth / 2.0],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "resonator_body",
+        [res_l - 0.04, res_w, res_h - plinth],
+        [res_x, 0.0, plinth + (res_h - plinth) / 2.0],
+        p.machine,
+        m,
+    );
+    block(
+        doc,
+        "resonator_vent",
+        [res_l * 0.65, 0.03, res_h * 0.42],
+        [res_x, -res_w / 2.0 - 0.01, plinth + res_h * 0.44],
+        p.dark,
+        m,
+    );
+    // Flexible armored fiber umbilical bridge from resonator to cutting cabin.
+    block(
+        doc,
+        "fiber_bridge",
+        [res_l * 0.6 + 0.4, 0.18, 0.14],
+        [-l / 2.0 + res_l, 0.0, res_h + 0.07],
+        p.black,
+        m,
+    );
+
+    // 2) Middle Class-1 enclosed laser cutting cabin.
+    let cabin_h = h - plinth;
+    block(
+        doc,
+        "cabin_bed",
+        [cabin_l, w, plinth],
+        [cabin_x, 0.0, plinth / 2.0],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "cabin_shell",
+        [cabin_l, w, cabin_h - 0.14],
+        [cabin_x, 0.0, plinth + (cabin_h - 0.14) / 2.0],
+        p.panel,
+        m,
+    );
+    block(
+        doc,
+        "cabin_roof",
+        [cabin_l + 0.04, w + 0.04, 0.14],
+        [cabin_x, 0.0, h - 0.07],
+        p.dark,
+        m,
+    );
+    // Bold blue brand/fascia stripe along front and rear roof edges.
+    for side in [-1.0, 1.0] {
+        block(
+            doc,
+            &format!("cabin_stripe_{side}"),
+            [cabin_l + 0.02, 0.025, 0.11],
+            [cabin_x, side * (w / 2.0 + 0.01), h - 0.22],
+            p.blue,
+            m,
+        );
+    }
+
+    // Wide front sliding access doors with dual laser-safe viewing windows.
+    let door_w = (cabin_l * 0.36).max(0.8);
+    let door_h = (cabin_h * 0.62).min(1.45);
+    let door_z = plinth + cabin_h * 0.48;
+    for (k, sx) in [-1.0, 1.0].into_iter().enumerate() {
+        let dx = cabin_x + sx * (cabin_l * 0.21);
+        block(
+            doc,
+            &format!("door_frame_{k}"),
+            [door_w + 0.06, 0.03, door_h + 0.06],
+            [dx, -w / 2.0 - 0.012, door_z],
+            p.dark,
+            m,
+        );
+        block(
+            doc,
+            &format!("door_panel_{k}"),
+            [door_w, 0.035, door_h],
+            [dx, -w / 2.0 - 0.016, door_z],
+            p.machine,
+            m,
+        );
+        // Orange laser-shielded glass viewing window.
+        let win_w = door_w * 0.78;
+        let win_h = door_h * 0.56;
+        let win_z = door_z + door_h * 0.1;
+        block(
+            doc,
+            &format!("window_trim_{k}"),
+            [win_w + 0.05, 0.02, win_h + 0.05],
+            [dx, -w / 2.0 - 0.032, win_z],
+            p.orange,
+            m,
+        );
+        block(
+            doc,
+            &format!("window_glass_{k}"),
+            [win_w, 0.024, win_h],
+            [dx, -w / 2.0 - 0.036, win_z],
+            p.glass,
+            m,
+        );
+        block(
+            doc,
+            &format!("door_handle_{k}"),
+            [0.035, 0.055, 0.34],
+            [dx - sx * (door_w * 0.42), -w / 2.0 - 0.055, door_z - 0.06],
+            p.steel,
+            m,
+        );
+    }
+    // Fume-extraction duct manifold on the cabin roof.
+    post(
+        doc,
+        "fume_duct",
+        0.16,
+        0.34,
+        [cabin_x - cabin_l * 0.25, w * 0.22, h + 0.17],
+        p.steel,
+        m,
+    );
+    // Laser warning plate on the cabin front-right corner.
+    block(
+        doc,
+        "laser_warning",
+        [0.2, 0.015, 0.14],
+        [cabin_x + cabin_l * 0.44, -w / 2.0 - 0.018, h - 0.45],
+        p.yellow,
+        m,
+    );
+
+    // 3) Right automatic dual-pallet shuttle changer table.
+    let table_h = 0.85;
+    let table_w = w * 0.84;
+    let rail_y = table_w / 2.0 - 0.08;
+    // Support legs standing flush on z = 0.
+    let legs = ((shuttle_l / 1.4).ceil() as usize).max(2);
+    for i in 0..=legs {
+        let lx = shuttle_x - shuttle_l / 2.0 + 0.15 + (shuttle_l - 0.3) * i as f64 / legs as f64;
+        for (s_idx, sy) in [-rail_y, rail_y].into_iter().enumerate() {
+            block(
+                doc,
+                &format!("shuttle_leg_{i}_{s_idx}"),
+                [0.12, 0.12, table_h - 0.12],
+                [lx, sy, (table_h - 0.12) / 2.0],
+                p.dark,
+                m,
+            );
+        }
+    }
+    // Longitudinal shuttle rails and steel guideways.
+    for (s_idx, sy) in [-rail_y, rail_y].into_iter().enumerate() {
+        block(
+            doc,
+            &format!("shuttle_beam_{s_idx}"),
+            [shuttle_l, 0.14, 0.14],
+            [shuttle_x, sy, table_h - 0.07],
+            p.dark,
+            m,
+        );
+        block(
+            doc,
+            &format!("shuttle_rail_{s_idx}"),
+            [shuttle_l, 0.05, 0.04],
+            [shuttle_x, sy, table_h + 0.02],
+            p.steel,
+            m,
+        );
+    }
+    // Yellow/black safety hazard bar along the front & rear shuttle edges.
+    let stripes = ((shuttle_l / 0.35).round() as usize).clamp(6, 20);
+    let sw = shuttle_l / stripes as f64;
+    for k in 0..stripes {
+        block(
+            doc,
+            &format!("shuttle_stripe_{k}"),
+            [sw, 0.015, 0.09],
+            [
+                shuttle_x - shuttle_l / 2.0 + sw * (k as f64 + 0.5),
+                -rail_y - 0.075,
+                table_h - 0.07,
+            ],
+            if k % 2 == 0 { p.yellow } else { p.black },
+            m,
+        );
+    }
+    // Serrated support slats across the shuttle pallet bed.
+    let slats = ((shuttle_l / 0.28).round() as usize).clamp(6, 18);
+    for k in 0..slats {
+        let sx = shuttle_x - shuttle_l / 2.0
+            + 0.18
+            + (shuttle_l - 0.36) * k as f64 / (slats - 1).max(1) as f64;
+        block(
+            doc,
+            &format!("slat_{k}"),
+            [0.018, table_w - 0.24, 0.05],
+            [sx, 0.0, table_h + 0.025],
+            p.dark,
+            m,
+        );
+    }
+    // Loaded sheet-metal workpiece plate resting on the shuttle table.
+    block(
+        doc,
+        "sheet_plate",
+        [shuttle_l * 0.84, table_w * 0.78, 0.014],
+        [shuttle_x, 0.0, table_h + 0.058],
+        p.steel,
+        m,
+    );
+    // Safety light curtain posts at the loading end (+X) of the shuttle table.
+    for (s_idx, sy) in [-(table_w / 2.0 + 0.06), table_w / 2.0 + 0.06]
+        .into_iter()
+        .enumerate()
+    {
+        block(
+            doc,
+            &format!("curtain_post_{s_idx}"),
+            [0.07, 0.07, 1.5],
+            [l / 2.0 - 0.04, sy, 0.75],
+            p.yellow,
+            m,
+        );
+    }
+
+    // 4) Operator CNC control console at front-left of the cutting cabin.
+    let ctrl_x = cabin_x - cabin_l * 0.34;
+    let ctrl_y = -w / 2.0 - 0.24;
+    block(
+        doc,
+        "ctrl_stand",
+        [0.16, 0.16, 1.15],
+        [ctrl_x, ctrl_y, 0.575],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "ctrl_base",
+        [0.36, 0.36, 0.04],
+        [ctrl_x, ctrl_y, 0.02],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "ctrl_desk",
+        [0.56, 0.24, 0.06],
+        [ctrl_x, ctrl_y - 0.06, 1.12],
+        p.machine,
+        m,
+    );
+    block(
+        doc,
+        "ctrl_head",
+        [0.56, 0.09, 0.44],
+        [ctrl_x, ctrl_y, 1.38],
+        p.dark,
+        m,
+    );
+    block(
+        doc,
+        "ctrl_screen",
+        [0.46, 0.015, 0.30],
+        [ctrl_x, ctrl_y - 0.048, 1.41],
+        p.screen,
+        m,
+    );
+    post(
+        doc,
+        "ctrl_e_stop",
+        0.026,
+        0.035,
+        [ctrl_x + 0.20, ctrl_y - 0.10, 1.17],
+        p.red,
+        m,
+    );
+    post(
+        doc,
+        "ctrl_start",
+        0.02,
+        0.025,
+        [ctrl_x - 0.18, ctrl_y - 0.10, 1.165],
+        p.green,
+        m,
+    );
+
+    // 5) Status stack light tower on the cabin roof front-right corner.
+    let tx = cabin_x + cabin_l * 0.44;
+    let ty = -w * 0.42;
+    post(
+        doc,
+        "tower_pole",
+        0.02,
+        0.24,
+        [tx, ty, h + 0.12],
+        p.steel,
+        m,
+    );
+    for (k, col) in [p.green, p.yellow, p.red].into_iter().enumerate() {
+        post(
+            doc,
+            &format!("tower_lamp_{k}"),
+            0.038,
+            0.06,
+            [tx, ty, h + 0.26 + k as f64 * 0.062],
+            col,
+            m,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -2127,6 +2742,18 @@ mod tests {
             "factory_wall",
             [0.0, 20.0, 0.0],
             json!({"length": 1.0, "height": 2.5}),
+        );
+        place(
+            &mut library,
+            "metal_3d_printer",
+            [10.0, 0.0, 0.0],
+            json!({"width": 4.0, "depth": 3.0, "height": 3.2}),
+        );
+        place(
+            &mut library,
+            "laser_cutter",
+            [20.0, 0.0, 0.0],
+            json!({"length": 16.0, "width": 5.5, "height": 3.2}),
         );
         let mut doc = Document::new();
         library.apply(&mut doc);

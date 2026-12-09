@@ -152,6 +152,8 @@ export default {
   'ABB IRB 1600 + 주행 트랙': 'ABB IRB 1600 + track',
   'CNC 선반': 'CNC lathe',
   'CNC 머시닝센터 (수직형)': 'CNC machining center (vertical)',
+  '3D 메탈 프린터': '3D metal printer',
+  '대형 레이저 컷팅기': 'Large laser cutting machine',
   '사출 성형기': 'Injection molding machine',
   '투입 팔레트 테이블': 'Infeed pallet table',
   '배출 팔레트 테이블': 'Outfeed pallet table',

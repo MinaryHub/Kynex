@@ -226,6 +226,28 @@ pub const TEMPLATES: &[Template] = &[
         ],
     },
     Template {
+        key: "metal_3d_printer",
+        name: "3D 메탈 프린터",
+        group: "공작기계",
+        // Industrial LPBF/DMLS metal additive manufacturing system.
+        params: &[
+            p("width", "폭", 2.5, 1.4, 4.0),
+            p("depth", "깊이", 1.4, 1.0, 3.0),
+            p("height", "높이", 2.3, 1.8, 3.2),
+        ],
+    },
+    Template {
+        key: "laser_cutter",
+        name: "대형 레이저 컷팅기",
+        group: "공작기계",
+        // Enclosed industrial fiber laser cutting system with dual shuttle table.
+        params: &[
+            p("length", "길이", 9.5, 5.0, 16.0),
+            p("width", "폭", 3.2, 2.0, 5.5),
+            p("height", "높이", 2.3, 1.8, 3.2),
+        ],
+    },
+    Template {
         key: "injection_molder",
         name: "사출 성형기",
         group: "성형기",
@@ -1979,6 +2001,10 @@ impl Library {
         if HUNG.contains(&item.template.as_str()) || !item.upright() {
             return;
         }
+        if item.template == "amr_stop" {
+            item.at.z = 0.0;
+            return;
+        }
         let Some((lo, hi)) = self.local_box(item) else {
             return;
         };
@@ -2002,6 +2028,7 @@ impl Library {
                     && o.upright()
                     && !HUNG.contains(&o.template.as_str())
                     && o.template != "floor_zone"
+                    && o.template != "amr_stop"
             })
             .cloned()
             .collect();
@@ -4361,13 +4388,22 @@ fn turntable(doc: &mut Document, c: &Colours, d: f64, h: f64) -> ObjectId {
     table
 }
 
-/// Where an AMR stops: a frame on the floor its size, and an arrow along
-/// +X, the way the AMR faces there. Returns the stop, an empty at its
+/// Where an AMR stops: a bay pad and frame on the floor its size, and an arrow
+/// along +X, the way the AMR faces there. Returns the stop, an empty at its
 /// middle.
 fn amr_stop(doc: &mut Document, c: &Colours, l: f64, w: f64) -> ObjectId {
     let stop = doc.add_object(Object::new("stop", ObjectData::Empty));
     let s = Some(stop);
     let t = 0.03;
+    // Solid floor bay pad so clicking anywhere inside the footprint selects the stop.
+    block(
+        doc,
+        "pad",
+        [(l - t * 2.0).max(0.1), (w - t * 2.0).max(0.1), 0.002],
+        [0.0, 0.0, 0.001],
+        c.trim,
+        s,
+    );
     for (name, size, at) in [
         ("edge_front", [l, t, 0.004], [0.0, -w / 2.0, 0.002]),
         ("edge_back", [l, t, 0.004], [0.0, w / 2.0, 0.002]),

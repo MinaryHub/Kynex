@@ -446,7 +446,7 @@ function refuseWhileRunning() {
   const now = performance.now();
   if (now - lockToldAt > 2500) {
     lockToldAt = now;
-    toast(t('실행 중에는 선택·편집할 수 없습니다 · 처음으로(Home)를 누르면 다시 됩니다'));
+    toast(t('실행 중에는 선택·편집할 수 없습니다 · 정지(■) 또는 처음으로(Home)를 누르면 다시 됩니다'));
   }
   return true;
 }
@@ -2646,6 +2646,26 @@ function playPause() {
   if (!flows && !robots) toast(t('실행할 공정 흐름도, 프로그램이 있는 로봇도 없습니다'));
 }
 
+// Stop the run (both process flow and robot programs) and return to editing
+// without clearing parts or resetting robots (unlike 처음으로 / Home).
+async function stopRun() {
+  try {
+    const answer = await fetch('/robot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'stop' }),
+    }).then((r) => (r.ok ? r.json() : { ok: false, error: `HTTP ${r.status}` }));
+    if (!answer.ok) return toast(tr(answer.error) || t('정지하지 못했습니다'));
+    for (const [uid, track] of tracks) {
+      batch.move(uid, track.rec.matrix);
+      if (gizmos.has(uid)) setGizmo(track.rec);
+    }
+    tracks.clear();
+  } catch (err) {
+    toast(t('KYNEX에 요청하지 못했습니다: {error}', { error: err.message }));
+  }
+}
+
 // Back to the start: the run stopped, every product taken away, the robots
 // posed as they stood when it started.
 async function resetRun() {
@@ -3102,10 +3122,11 @@ const _xm = new THREE.Matrix4();
 // only when it changes.
 let playShown = '';
 function showPlay() {
+  const active = running();
   const held = paused();
-  const on = running() && !held;
+  const on = active && !held;
   const speed = robotPanel.clock?.speed ?? 1;
-  const key = `${on}|${held}|${speed}`;
+  const key = `${active}|${on}|${held}|${speed}`;
   if (key === playShown) return;
   playShown = key;
   // The badge over the view: the one run control.
@@ -3114,6 +3135,8 @@ function showPlay() {
   badge.classList.toggle('on', on);
   badge.classList.toggle('held', held);
   badge.querySelector('.run-word').textContent = on ? t('실행 중') : held ? t('일시정지') : t('정지');
+  const stopBtn = badge.querySelector('[data-run="stop"]');
+  if (stopBtn) stopBtn.hidden = !active;
   const sp = badge.querySelector('.run-speed');
   sp.textContent = `${speed}×`;
   sp.classList.toggle('fast', speed !== 1);
@@ -3121,6 +3144,7 @@ function showPlay() {
 document.getElementById('run-badge')?.addEventListener('click', (e) => {
   const act = e.target.closest('[data-run]')?.dataset.run;
   if (act === 'toggle') playPause();
+  else if (act === 'stop') stopRun();
   else if (act === 'faster') stepSpeed(true);
   else if (act === 'slower') stepSpeed(false);
 });

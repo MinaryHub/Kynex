@@ -285,6 +285,16 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 @keyframes run-pulse {
   50% { opacity: 0.35; transform: scale(0.75); }
 }
+.run-badge .run-stop {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  font-size: 12px;
+  line-height: 1;
+  color: #ff8585;
+  background: rgba(217, 83, 79, 0.22);
+}
+.run-badge .run-stop:hover { background: rgba(217, 83, 79, 0.42); color: #fff; }
 .run-badge .run-step {
   width: 28px;
   height: 28px;
@@ -1328,7 +1338,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
   .icon-btn svg { width: 20px; height: 20px; }
   .ctx-item { padding: 11px 14px; }
   .ctx-col { min-width: 200px; }
-  .run-step { min-width: 36px; min-height: 32px; }
+  .run-step, .run-stop { min-width: 36px; min-height: 32px; }
   .text-btn { min-height: 34px; padding-left: 12px; padding-right: 12px; }
   input[type="checkbox"] { width: 20px; height: 20px; }
   .update-btn { padding: 6px 10px; }

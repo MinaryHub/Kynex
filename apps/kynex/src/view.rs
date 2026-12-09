@@ -1178,6 +1178,8 @@ impl Stage {
                     None => {
                         self.runners.clear();
                         self.clock.paused = false;
+                        let scene = self.base.as_ref().unwrap_or(doc);
+                        self.cell.handle(scene, r#"{"op":"flow","action":"stop"}"#);
                     }
                 }
                 Ok(())
@@ -2580,7 +2582,19 @@ mod tests {
             true,
         );
         assert!(!stage.clock.paused);
-        // Back to the start: not paused either.
+        // Global stop while paused: stops the flow and clears paused so
+        // the user can edit again without clearing parts.
+        ask(&mut stage, &doc, json!({"op": "pause"}), true);
+        ask(&mut stage, &doc, json!({"op": "stop"}), true);
+        assert!(!stage.clock.paused);
+        assert!(!stage.cell.flow_running());
+        // Restart, pause, then back to the start: not paused either.
+        ask(
+            &mut stage,
+            &doc,
+            json!({"op": "flow", "action": "start"}),
+            true,
+        );
         ask(&mut stage, &doc, json!({"op": "pause"}), true);
         ask(&mut stage, &doc, json!({"op": "reset_run"}), true);
         assert!(!stage.clock.paused);

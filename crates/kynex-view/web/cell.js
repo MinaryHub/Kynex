@@ -2059,13 +2059,15 @@ export class CellPanel {
       if (d < 14 && (!best || d < best.d)) best = { d, tip: l, a: o.userData.a };
     }
     if (best) return { tip: best.tip, a: best.a };
-    // An AMR lane: within 8 pixels of its line.
+    // An AMR lane: within 8 pixels of its line, away from the stop pads at
+    // its ends so clicking a stop selects the stop rather than its lane.
     let lane = null;
     for (const o of this.markers.children) {
       const l = o.userData.lane;
       if (!l) continue;
       const [ax, ay] = project(o.userData.p);
       const [bx, by] = project(o.userData.q);
+      if (Math.hypot(x - ax, y - ay) < 18 || Math.hypot(x - bx, y - by) < 18) continue;
       const [dx, dy] = [bx - ax, by - ay];
       const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / Math.max(dx * dx + dy * dy, 1e-9)));
       const d = Math.hypot(ax + t * dx - x, ay + t * dy - y);

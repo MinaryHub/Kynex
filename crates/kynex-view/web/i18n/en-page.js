@@ -366,7 +366,7 @@ export default {
   '아직 저장된 프로젝트가 없습니다': 'No saved projects yet',
   '눌러서 사본을 만들어 열기': 'Click to open a copy',
   'AI 채팅': 'AI chat',
-  'Claude·GPT·Gemini에게 말로 시뮬레이션을 시킵니다': 'Tell Claude, GPT or Gemini what to do with the simulation',
+  'Claude·GPT·Gemini·EXAONE에게 말로 시뮬레이션을 시킵니다': 'Tell Claude, GPT, Gemini or EXAONE what to do with the simulation',
   '새 대화': 'New chat',
   '대화를 지우고 새로 시작합니다': 'Clear the conversation and start over',
   '모델과 API 키': 'Model and API key',

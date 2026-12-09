@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -45,6 +47,10 @@ const ROBOT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The most bytes a robot request may carry.
 const ROBOT_LIMIT: usize = 64 * 1024;
+
+/// The most bytes a local AI proxy request may carry (conversation history
+/// plus tool results).
+const AI_PROXY_LIMIT: usize = 4 << 20;
 
 /// The most bytes a model imported may have.
 pub const IMPORT_LIMIT: usize = 256 << 20;
@@ -656,6 +662,42 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             ),
         };
     }
+    // Local-only CORS fallback for AI providers (e.g. EXAONE or a corporate /
+    // self-hosted OpenAI-compatible server that does not send CORS headers).
+    // Never exposed to remote LAN viewers, and requires JSON so cross-origin
+    // web pages cannot trigger it.
+    if method == "POST" && path == "/api/v1/ai/proxy" {
+        if !local {
+            return respond(&mut out, "403 Forbidden", "text/plain", b"local only");
+        }
+        if !json_body {
+            return respond(
+                &mut out,
+                "415 Unsupported Media Type",
+                "text/plain",
+                b"JSON only",
+            );
+        }
+        if length == 0 || length > AI_PROXY_LIMIT {
+            return respond(
+                &mut out,
+                "413 Payload Too Large",
+                "text/plain",
+                b"0 or too large",
+            );
+        }
+        let mut raw = Vec::with_capacity(length.min(1 << 20));
+        (&mut reader).take(length as u64).read_to_end(&mut raw)?;
+        if raw.len() != length {
+            return respond(
+                &mut out,
+                "400 Bad Request",
+                "text/plain",
+                b"incomplete body",
+            );
+        }
+        return handle_ai_proxy(&mut out, &raw);
+    }
     if method != "GET" {
         return respond(
             &mut out,
@@ -866,6 +908,228 @@ fn respond_with(
     )?;
     out.write_all(body)?;
     out.flush()
+}
+
+/// Headers the local AI proxy lets through to the upstream provider.
+const AI_PROXY_HEADERS: [&str; 7] = [
+    "content-type",
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "anthropic-version",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+];
+
+struct AiProxyRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn has_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn parse_ai_proxy_request(raw: &[u8]) -> Result<AiProxyRequest, &'static str> {
+    let v: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid JSON")?;
+    let url = v
+        .get("url")
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && u.len() <= 2048 && !has_ctrl(u))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or("url must be http(s)")?
+        .to_string();
+    let mut headers = Vec::new();
+    let mut has_content_type = false;
+    if let Some(map) = v.get("headers").and_then(|h| h.as_object()) {
+        for (name, val) in map {
+            let lower = name.trim().to_ascii_lowercase();
+            if !AI_PROXY_HEADERS.contains(&lower.as_str()) {
+                return Err("header not allowed");
+            }
+            let Some(text) = val.as_str().filter(|t| t.len() <= 4096 && !has_ctrl(t)) else {
+                return Err("invalid header value");
+            };
+            if lower == "content-type" {
+                has_content_type = true;
+            }
+            headers.push((lower, text.to_string()));
+        }
+    }
+    if !has_content_type {
+        headers.push(("content-type".into(), "application/json".into()));
+    }
+    let body = match v.get("body") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => String::new(),
+    };
+    Ok(AiProxyRequest { url, headers, body })
+}
+
+fn escape_curl_config(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn http_status_line(code: u16) -> String {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        529 => "Overloaded",
+        _ => "Upstream",
+    };
+    format!("{code} {reason}")
+}
+
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_temp_body(bytes: &[u8]) -> io::Result<TempFile> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("kynex-ai-proxy-{}-{seq}.json", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(TempFile(path))
+}
+
+/// Forwards an AI API POST request through the system's `curl` (so OS proxy
+/// settings and certificates apply and API keys travel over stdin via `-K -`,
+/// never on the command line or on disk).
+fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
+    let req = match parse_ai_proxy_request(raw) {
+        Ok(r) => r,
+        Err(msg) => {
+            let body = json!({"error": {"message": msg}}).to_string();
+            return respond(out, "400 Bad Request", "application/json", body.as_bytes());
+        }
+    };
+    let tmp = match write_temp_body(req.body.as_bytes()) {
+        Ok(t) => t,
+        Err(e) => {
+            let body = json!({"error": {"message": format!("proxy temp file: {e}")}}).to_string();
+            return respond(
+                out,
+                "500 Internal Server Error",
+                "application/json",
+                body.as_bytes(),
+            );
+        }
+    };
+    let mut cfg = format!("url = \"{}\"\n", escape_curl_config(&req.url));
+    for (name, val) in &req.headers {
+        cfg.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            escape_curl_config(name),
+            escape_curl_config(val)
+        ));
+    }
+    let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    cmd.args([
+        "-sS",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "180",
+        "-X",
+        "POST",
+        "-K",
+        "-",
+        "--data-binary",
+    ])
+    .arg(format!("@{}", tmp.0.display()))
+    .args(["-w", "\n%{http_code}"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let body = json!({"error": {"message": format!("curl unavailable: {e}")}}).to_string();
+            return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let result = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            let body = json!({"error": {"message": format!("proxy failed: {e}")}}).to_string();
+            return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+        }
+    };
+    drop(tmp);
+    if !result.status.success() {
+        let err = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        let msg = if err.is_empty() {
+            "upstream request failed".to_string()
+        } else {
+            err
+        };
+        let body = json!({"error": {"message": msg}}).to_string();
+        return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+    }
+    let stdout = result.stdout;
+    let Some(split) = stdout.iter().rposition(|&b| b == b'\n') else {
+        let body = json!({"error": {"message": "invalid proxy response"}}).to_string();
+        return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+    };
+    let code = std::str::from_utf8(&stdout[split + 1..])
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&c| (100..=599).contains(&c));
+    let Some(code) = code else {
+        let body = json!({"error": {"message": "invalid upstream status"}}).to_string();
+        return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+    };
+    let upstream_body = &stdout[..split];
+    let status = http_status_line(code);
+    respond(out, &status, "application/json", upstream_body)
 }
 
 fn stream_events(
@@ -1337,5 +1601,126 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"sunk\":12"), "{resp}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn ai_proxy_validates_url_and_headers() {
+        let server = Server::start("127.0.0.1:0").unwrap();
+        let addr = server.addr();
+
+        // Non-JSON rejected (CSRF guard).
+        let form = post(
+            addr,
+            "/api/v1/ai/proxy",
+            "text/plain",
+            "{\"url\":\"https://api.exaone.ai/v1/chat/completions\"}",
+        );
+        assert!(form.starts_with("HTTP/1.1 415"), "{form}");
+
+        // Non-http(s) URL rejected.
+        let file_url = post(
+            addr,
+            "/api/v1/ai/proxy",
+            "application/json",
+            "{\"url\":\"file:///etc/passwd\",\"body\":\"{}\"}",
+        );
+        assert!(file_url.starts_with("HTTP/1.1 400"), "{file_url}");
+
+        // Disallowed header rejected.
+        let bad_header = post(
+            addr,
+            "/api/v1/ai/proxy",
+            "application/json",
+            "{\"url\":\"https://api.exaone.ai/v1/chat/completions\",\"headers\":{\"cookie\":\"a=b\"},\"body\":\"{}\"}",
+        );
+        assert!(bad_header.starts_with("HTTP/1.1 400"), "{bad_header}");
+
+        // Control characters in header rejected.
+        let crlf = post(
+            addr,
+            "/api/v1/ai/proxy",
+            "application/json",
+            "{\"url\":\"https://api.exaone.ai/v1/chat/completions\",\"headers\":{\"authorization\":\"Bearer x\\r\\nEvil: 1\"},\"body\":\"{}\"}",
+        );
+        assert!(crlf.starts_with("HTTP/1.1 400"), "{crlf}");
+    }
+
+    #[test]
+    fn ai_proxy_forwards_post_and_status() {
+        let server = Server::start("127.0.0.1:0").unwrap();
+        let addr = server.addr();
+
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let mock = thread::spawn(move || {
+            for (status, reply_body) in [
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"안녕"}}]}"#,
+                ),
+                (
+                    "429 Too Many Requests",
+                    r#"{"error":{"message":"rate limit exceeded"}}"#,
+                ),
+            ] {
+                let (mut conn, _) = upstream.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut head = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body);
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer ex-test-key"),
+                    "{head}"
+                );
+                assert!(body.contains("\"k-exaone_v2.5\""), "{body}");
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                    reply_body.len()
+                )
+                .unwrap();
+                conn.flush().unwrap();
+            }
+        });
+
+        let payload = json!({
+            "url": format!("http://{up_addr}/v1/chat/completions"),
+            "headers": {
+                "content-type": "application/json",
+                "authorization": "Bearer ex-test-key",
+            },
+            "body": json!({"model": "k-exaone_v2.5", "reasoning_effort": "low"}).to_string(),
+        })
+        .to_string();
+
+        let ok_resp = post(addr, "/api/v1/ai/proxy", "application/json", &payload);
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
+        assert!(ok_resp.contains("안녕"), "{ok_resp}");
+
+        let limited = post(addr, "/api/v1/ai/proxy", "application/json", &payload);
+        assert!(
+            limited.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "{limited}"
+        );
+        assert!(limited.contains("rate limit exceeded"), "{limited}");
+
+        mock.join().unwrap();
     }
 }

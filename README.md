@@ -594,14 +594,16 @@ project's name in the same dialog. The panels over the toolbar —
 projects, the site's drawing, the PLC — close when something outside
 them is clicked, or on Esc.
 
-**AI 채팅.** The right panel's second tab is a chat with Claude, GPT or Gemini that works the
-simulation. Pick the provider, the model (Claude Opus 5.5, GPT-5 and
-Gemini 2.5 Pro to start with; any other can be typed in) and paste an API
+**AI 채팅.** The right panel's second tab is a chat with Claude, GPT, Gemini or EXAONE (LG AI Research) that works the
+simulation. Pick the provider, the model (Claude Opus 5.5, GPT-5,
+Gemini 2.5 Pro and K-EXAONE 2.5 `k-exaone_v2.5` to start with; any other can be typed in) and paste an API
 key, then press 저장. The key is kept by KYNEX with the user's settings
 (`ai.json` beside `recent.json`, for the user alone to read; never in a
 project file), so it is there in whichever window or port the page opens;
 the panel shows only its last four characters. The page calls the provider
-itself (`web/chat.js`). The model works through tools
+itself (`web/chat.js`), falling back on this computer to the local-only
+proxy (`POST /api/v1/ai/proxy`) when a provider or self-hosted server does
+not send browser CORS headers. The model works through tools
 that are the page's own requests to KYNEX:
 - read the scene, the flow and its figures (`get_state`) and the library's templates;
 - place, move, resize and remove equipment;
@@ -615,7 +617,10 @@ the conversation, a failed one in red, and 중지 stops it between calls.
 After a change it waits for KYNEX to tell the page of it before it reads
 the state again. With Claude, a request its safeguards decline goes to a
 fallback model (`fallbacks: "default"`), and the conversation so far is
-read from the prompt cache on each round.
+read from the prompt cache on each round. With EXAONE (`api.exaone.ai`),
+requests default to `reasoning_effort: "low"` for responsive tool loops and
+retry briefly on `429` rate limits; setting a custom API URL lets you point
+at a self-hosted EXAONE (e.g. K-EXAONE 2.0 on vLLM/Ollama) as well.
 
 **MCP 서버 (`kynex mcp`).** External MCP clients (Claude Desktop, Cursor,
 Claude Code, etc.) can drive a running KYNEX instance over stdio JSON-RPC 2.0

@@ -1300,3 +1300,84 @@ fn custom_meshes_save_as_binary_base64_and_read_legacy_arrays() {
     assert_eq!(lib.customs.len(), 1);
     assert_eq!(lib.items.len(), 1);
 }
+
+#[test]
+fn amr_stop_moves_cleanly_on_the_floor_with_clickable_pad() {
+    let mut library = Library::default();
+    let (placed, roles) = ask(
+        &mut library,
+        json!({"op": "place", "template": "amr_stop", "at": [1.0, 2.0, 0.0]}),
+    );
+    assert_eq!(placed["ok"], true, "{placed}");
+    assert_eq!(roles.added.len(), 1);
+    let stop_uid = roles.added[0].0;
+    assert_eq!(roles.added[0].2, Kind::Stop);
+
+    // Move the stop with snap + settle, as the 3D gizmo does on release.
+    let (moved, _) = ask(
+        &mut library,
+        json!({
+            "op": "move",
+            "item": 1,
+            "at": [4.5, -2.5, 0.2],
+            "yaw": std::f64::consts::FRAC_PI_2,
+            "snap": true,
+            "settle": true,
+        }),
+    );
+    assert_eq!(moved["ok"], true, "{moved}");
+    let (doc, _) = shown(&mut library);
+    // Settled cleanly onto the floor (z = 0) at the new XY position.
+    let root = doc.object_by_uid(Uid::from_raw(stop_uid)).unwrap();
+    let pos = doc.world_transform(root).translation;
+    assert!((pos - DVec3::new(4.5, -2.5, 0.0)).length() < 1e-9, "{pos}");
+    // Has a solid clickable pad mesh inside the border frame.
+    let pad = named(&doc, "pad");
+    assert!(doc.object(pad).unwrap().mesh().is_some());
+
+    // An AMR settled directly over the stop stays on the floor (not lifted onto the pad).
+    let (amr_placed, _) = ask(
+        &mut library,
+        json!({"op": "place", "template": "amr", "at": [4.5, -2.5, 0.0], "settle": true}),
+    );
+    assert_eq!(amr_placed["ok"], true, "{amr_placed}");
+    let amr_item = library
+        .items()
+        .iter()
+        .find(|i| i.template == "amr")
+        .unwrap();
+    assert!(
+        amr_item.at.z.abs() < 1e-6,
+        "amr lifted to {}",
+        amr_item.at.z
+    );
+}
+
+#[test]
+fn metal_3d_printer_and_laser_cutter_place_and_resize() {
+    let mut library = Library::default();
+    let (p1, _) = ask(
+        &mut library,
+        json!({"op": "place", "template": "metal_3d_printer", "at": [0.0, 0.0, 0.0]}),
+    );
+    assert_eq!(p1["ok"], true, "{p1}");
+    let (p2, _) = ask(
+        &mut library,
+        json!({"op": "place", "template": "laser_cutter", "at": [8.0, 0.0, 0.0]}),
+    );
+    assert_eq!(p2["ok"], true, "{p2}");
+
+    let (r1, _) = ask(
+        &mut library,
+        json!({"op": "resize", "item": 1, "params": {"width": 3.0, "depth": 1.8, "height": 2.6}}),
+    );
+    assert_eq!(r1["ok"], true, "{r1}");
+    let (r2, _) = ask(
+        &mut library,
+        json!({"op": "resize", "item": 2, "params": {"length": 12.0, "width": 4.0, "height": 2.5}}),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+
+    let (doc, _) = shown(&mut library);
+    assert!(doc.object_count() > 40);
+}

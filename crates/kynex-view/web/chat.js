@@ -1,4 +1,4 @@
-// The AI chat: a conversation with Claude, GPT or Gemini that works the
+// The AI chat: a conversation with Claude, GPT, Gemini or EXAONE that works the
 // simulation through tools — reading the scene and its process flow,
 // placing, moving and removing equipment, setting roles and links, running
 // the flow — each a request to KYNEX (`/robot`) as the page's own panels
@@ -21,6 +21,12 @@ const PROVIDERS = {
   claude: { name: 'Claude', model: 'claude-opus-5-5', keys: 'https://platform.claude.com/settings/keys' },
   openai: { name: 'GPT', model: 'gpt-5', keys: 'https://platform.openai.com/api-keys' },
   gemini: { name: 'Gemini', model: 'gemini-2.5-pro', keys: 'https://aistudio.google.com/apikey' },
+  exaone: {
+    name: 'EXAONE',
+    model: 'k-exaone_v2.5',
+    url: 'https://api.exaone.ai/v1/chat/completions',
+    keys: 'https://docs.exaone.ai',
+  },
 };
 
 // How many rounds of tool use one message may take before it stops.
@@ -285,7 +291,8 @@ export class ChatPanel {
     this.waiting = [];
     this.renderSettings();
     store.load().then(() => {
-      this.provider = store.get('provider', 'claude');
+      const saved = store.get('provider', 'claude');
+      this.provider = PROVIDERS[saved] ? saved : 'claude';
       this.renderSettings();
     });
     this.el.addEventListener('click', (e) => this.onClick(e));
@@ -419,7 +426,7 @@ export class ChatPanel {
   // answers without a tool, is stopped, or has taken too many rounds.
   async converse(key, baseUrl, thinking) {
     const model = store.get(`${this.provider}.model`, PROVIDERS[this.provider].model);
-    const ask = { claude: askClaude, openai: askOpenAI, gemini: askGemini }[this.provider];
+    const ask = { claude: askClaude, openai: askOpenAI, gemini: askGemini, exaone: askExaone }[this.provider];
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (this.stopped) return this.add('note', t('중지했습니다'));
       const reply = await ask(key, model, this.history, baseUrl);
@@ -698,11 +705,35 @@ async function failed(response, who) {
   return new Error(`${who} ${response.status}: ${detail || response.statusText}`);
 }
 
+// Calls the provider directly from the browser first; if the browser
+// blocks it (CORS, e.g. EXAONE or a corporate/local LLM without
+// Access-Control-Allow-Origin), falls back to KYNEX's local-only proxy.
+async function providerFetch(endpoint, init) {
+  try {
+    return await fetch(endpoint, init);
+  } catch (err) {
+    if (!here || !(err instanceof TypeError)) throw err;
+    return await fetch('/api/v1/ai/proxy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: endpoint, headers: init.headers ?? {}, body: init.body ?? '' }),
+    });
+  }
+}
+
 // --- Claude (Messages API) ----------------------------------------------
 //
 // The history kept neutral: user text, the provider's own assistant turns
 // (kept whole, to send back unchanged — Claude's thinking blocks with
 // them), and tool results.
+
+function claudeMessagesUrl(baseUrl) {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return 'https://api.anthropic.com/v1/messages';
+  if (clean.endsWith('/v1/messages') || clean.endsWith('/messages')) return clean;
+  if (clean.endsWith('/v1')) return `${clean}/messages`;
+  return `${clean}/v1/messages`;
+}
 
 async function askClaude(key, model, history, baseUrl = '') {
   const messages = [];
@@ -720,9 +751,10 @@ async function askClaude(key, model, history, baseUrl = '') {
         })),
       });
   }
+  const isOfficial = !baseUrl.trim() || /^https:\/\/api\.anthropic\.com(\/|$)/i.test(baseUrl.trim());
   // A model declined by its safeguards is answered by another, where the
   // model takes it.
-  const fallback = !baseUrl && /^claude-(opus-5-5|opus-5|fable-5-1|sonnet-5-5)$/.test(model);
+  const fallback = isOfficial && /^claude-(opus-5-5|opus-5|fable-5-2|fable-5-1|sonnet-5-5)$/.test(model);
   const headers = {
     'content-type': 'application/json',
     'anthropic-version': '2026-10-21',
@@ -736,13 +768,21 @@ async function askClaude(key, model, history, baseUrl = '') {
     system: SYSTEM,
     tools: TOOLS.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters })),
     messages,
-    // The conversation so far read from the cache on each round: a long
-    // one, its tool results with it, is not paid for anew every time.
-    cache_control: { type: 'ephemeral' },
   };
+  // The conversation so far read from the cache on each round: a long
+  // one, its tool results with it, is not paid for anew every time.
+  if (isOfficial) body.cache_control = { type: 'ephemeral' };
   if (fallback) body.fallbacks = 'default';
-  const endpoint = baseUrl ? `${baseUrl.replace(/\/+$/, '')}/v1/messages` : 'https://api.anthropic.com/v1/messages';
-  const response = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body) });
+  const endpoint = claudeMessagesUrl(baseUrl);
+  const payload = JSON.stringify(body);
+  let response;
+  for (let attempt = 0; ; attempt++) {
+    response = await providerFetch(endpoint, { method: 'POST', headers, body: payload });
+    if ((response.status !== 429 && response.status !== 529) || attempt >= 2) break;
+    const retryAfter = Number(response.headers.get('retry-after'));
+    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : 1500 * (attempt + 1);
+    await sleep(waitMs);
+  }
   if (!response.ok) throw await failed(response, 'Claude');
   const m = await response.json();
   const content = m.content ?? [];
@@ -754,12 +794,27 @@ async function askClaude(key, model, history, baseUrl = '') {
     m.stop_reason === 'tool_use'
       ? content.filter((b) => b.type === 'tool_use').map((b) => ({ id: b.id, name: b.name, args: b.input }))
       : [];
+  if (!text && !calls.length && !notice) notice = t('답이 없습니다');
   return { turn: { role: 'assistant', claude: content }, text, calls, notice };
 }
 
-// --- GPT / OpenAI-compatible (Chat Completions, Ollama, vLLM) -----------
+// --- GPT / OpenAI-compatible (Chat Completions, EXAONE, Ollama, vLLM) ---
 
-async function askOpenAI(key, model, history, baseUrl = '') {
+function openAICompletionsUrl(baseUrl, defaultUrl) {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return defaultUrl;
+  if (clean.endsWith('/chat/completions')) return clean;
+  if (/^https:\/\/api\.exaone\.ai$/i.test(clean)) return `${clean}/v1/chat/completions`;
+  return `${clean}/chat/completions`;
+}
+
+async function askOpenAI(key, model, history, baseUrl = '', opts = {}) {
+  const {
+    label = 'GPT',
+    defaultUrl = 'https://api.openai.com/v1/chat/completions',
+    extraBody = null,
+    retry429 = false,
+  } = opts;
   const messages = [{ role: 'system', content: SYSTEM }];
   for (const h of history) {
     if (h.role === 'user') messages.push({ role: 'user', content: h.text });
@@ -769,20 +824,23 @@ async function askOpenAI(key, model, history, baseUrl = '') {
   }
   const headers = { 'content-type': 'application/json' };
   if (key) headers.authorization = `Bearer ${key}`;
-  const clean = baseUrl.replace(/\/+$/, '');
-  const endpoint = clean
-    ? (clean.endsWith('/chat/completions') ? clean : `${clean}/chat/completions`)
-    : 'https://api.openai.com/v1/chat/completions';
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model,
-      messages,
-      tools: TOOLS.map((tool) => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })),
-    }),
-  });
-  if (!response.ok) throw await failed(response, 'GPT');
+  const endpoint = openAICompletionsUrl(baseUrl, defaultUrl);
+  const body = {
+    model,
+    messages,
+    tools: TOOLS.map((tool) => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })),
+  };
+  if (extraBody) Object.assign(body, extraBody);
+  const payload = JSON.stringify(body);
+  let response;
+  for (let attempt = 0; ; attempt++) {
+    response = await providerFetch(endpoint, { method: 'POST', headers, body: payload });
+    if (!retry429 || response.status !== 429 || attempt >= 2) break;
+    const retryAfter = Number(response.headers.get('retry-after'));
+    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : 1500 * (attempt + 1);
+    await sleep(waitMs);
+  }
+  if (!response.ok) throw await failed(response, label);
   const r = await response.json();
   const choice = r.choices?.[0] ?? {};
   const msg = choice.message ?? { role: 'assistant', content: '' };
@@ -795,8 +853,24 @@ async function askOpenAI(key, model, history, baseUrl = '') {
     }
     return { id: c.id, name: c.function?.name, args };
   });
-  const notice = choice.finish_reason === 'length' ? t('답이 길어 잘렸습니다') : msg.refusal ? msg.refusal : null;
-  return { turn: { role: 'assistant', openai: msg }, text: (msg.content ?? '').trim(), calls, notice };
+  const text = (msg.content ?? '').trim();
+  let notice = choice.finish_reason === 'length' ? t('답이 길어 잘렸습니다') : msg.refusal ? msg.refusal : null;
+  if (!text && !calls.length && !notice) notice = t('답이 없습니다');
+  return { turn: { role: 'assistant', openai: msg }, text, calls, notice };
+}
+
+// --- EXAONE (LG AI Research, OpenAI-compatible Chat Completions) --------
+
+async function askExaone(key, model, history, baseUrl = '') {
+  const isOfficial = !baseUrl.trim() || /^https:\/\/api\.exaone\.ai(\/|$)/i.test(baseUrl.trim());
+  return askOpenAI(key, model, history, baseUrl, {
+    label: 'EXAONE',
+    defaultUrl: PROVIDERS.exaone.url,
+    // K-EXAONE 2.5 defaults to reasoning_effort="max" (40s+ per turn);
+    // "low" keeps interactive tool-calling turns responsive.
+    extraBody: isOfficial ? { reasoning_effort: 'low' } : null,
+    retry429: isOfficial,
+  });
 }
 
 // --- Gemini (generateContent) -------------------------------------------
@@ -816,7 +890,7 @@ async function askGemini(key, model, history, baseUrl = '') {
   const headers = { 'content-type': 'application/json' };
   if (key) headers['x-goog-api-key'] = key;
   const host = baseUrl ? baseUrl.replace(/\/+$/, '') : 'https://generativelanguage.googleapis.com';
-  const response = await fetch(`${host}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+  const response = await providerFetch(`${host}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers,
     body: JSON.stringify({

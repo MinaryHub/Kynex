@@ -31,7 +31,7 @@ pub const HAND: f64 = 2.0;
 const REACH: f64 = 0.6;
 
 /// How far from a flow component the stop it is served at may be, metres.
-const NEAR: f64 = 4.0;
+pub const NEAR: f64 = 4.0;
 
 /// How far in from its start a robot puts a part onto a belt, metres: its
 /// gripper, wider than the part, clear of the drum at the belt's end.
@@ -49,7 +49,7 @@ pub const MOST_LANES: usize = 4;
 
 /// The share of a full charge under which an AMR takes no more jobs and,
 /// once free, goes to charge.
-const LOW: f64 = 0.2;
+pub const LOW: f64 = 0.2;
 
 /// A part to carry, and how far it has got.
 /// A part for a robot to carry: the part, where it is, where it goes, the
@@ -322,17 +322,21 @@ impl Cell {
             .and_then(|s| s.docks.get(&object))
             .map(|d| d.0);
         let at = seen.or_else(|| Self::dock(doc, c).map(|d| d.0))?;
-        Self::nearest_stop(places, at)
+        Self::nearest_stop_within(places, at, self.flow_cfg.amr_near_m())
     }
 
-    /// The stop of `places` nearest point `at`, within reach of it, if there
+    /// The stop of `places` nearest point `at`, within `near` metres, if there
     /// is one.
-    fn nearest_stop(places: &BTreeMap<u64, (DVec3, f64)>, at: DVec3) -> Option<u64> {
+    fn nearest_stop_within(
+        places: &BTreeMap<u64, (DVec3, f64)>,
+        at: DVec3,
+        near: f64,
+    ) -> Option<u64> {
         let at = at.truncate();
         places
             .iter()
             .map(|(n, (p, _))| (*n, p.truncate().distance(at)))
-            .filter(|(_, d)| *d <= NEAR)
+            .filter(|(_, d)| *d <= near)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(n, _)| n)
     }
@@ -344,9 +348,10 @@ impl Cell {
 
     /// Whether AMR `c` is free for a job (see `free_amr`).
     fn free(&self, c: &Component) -> bool {
+        let low = self.flow_cfg.amr_low_share();
         c.kind == Kind::Amr
             && c.mirror.is_none()
-            && (c.props.battery <= 0.0 || self.energy.get(&c.object).is_none_or(|e| *e >= LOW))
+            && (c.props.battery <= 0.0 || self.energy.get(&c.object).is_none_or(|e| *e >= low))
             && !self
                 .jobs
                 .iter()
@@ -410,11 +415,11 @@ impl Cell {
         dist
     }
 
-    /// Gives the parts waiting for an AMR to the AMRs free, as a fleet
-    /// manager does: the nearest pair first — the AMR that gets soonest,
-    /// along the lanes, to where a part waits — then the next nearest, and
-    /// so on. Not job by job in turn, which sends an AMR just free past a
-    /// part beside it to one across the floor. Returns whether any went.
+    /// Gives the parts waiting for an AMR to the AMRs free, according to the
+    /// configured dispatch policy (`flow_cfg.amr_dispatch`):
+    /// - 0 (nearest): nearest `(AMR, stop)` pair first (default).
+    /// - 1 (FIFO): oldest waiting job first, matched with the nearest free AMR.
+    /// - 2 (battery): highest-battery free AMR first (tie-break by distance).
     fn dispatch(&mut self, doc: &Document) -> bool {
         let places = self.stop_places(doc);
         let mut waiting: Vec<(usize, u64)> = self
@@ -446,6 +451,7 @@ impl Cell {
         // An AMR sets out with a full load (its 적재량), or once the first
         // part has waited its 모아 싣기 time: not with each part as it comes.
         let now = self.last_tick.unwrap_or(0.0);
+        let policy = self.flow_cfg.amr_dispatch;
         let ready = |cell: &Cell, amr: u64, k: usize| {
             let Some(c) = cell.components.iter().find(|c| c.object == amr) else {
                 return true;
@@ -470,22 +476,25 @@ impl Cell {
                 .flat_map(|(f, (amr, d))| {
                     let named = &named;
                     let ready = &ready;
+                    let charge = cell.energy.get(amr).copied().unwrap_or(1.0);
                     waiting.iter().enumerate().map(move |(w, (k, stop))| {
                         let theirs = named[*k].is_none_or(|r| r == *amr) && ready(cell, *amr, *k);
-                        (
-                            f,
-                            w,
-                            if theirs {
-                                d.get(stop).copied().unwrap_or(f64::INFINITY)
-                            } else {
-                                f64::INFINITY
-                            },
-                        )
+                        let dist = if theirs {
+                            d.get(stop).copied().unwrap_or(f64::INFINITY)
+                        } else {
+                            f64::INFINITY
+                        };
+                        let since = cell.jobs[*k].since;
+                        (f, w, dist, since, charge)
                     })
                 })
-                .filter(|(.., d)| d.is_finite())
-                .min_by(|a, b| a.2.total_cmp(&b.2));
-            let Some((f, w, _)) = best else {
+                .filter(|(_, _, d, _, _)| d.is_finite())
+                .min_by(|a, b| match policy {
+                    1 => a.3.total_cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)),
+                    2 => b.4.total_cmp(&a.4).then_with(|| a.2.total_cmp(&b.2)),
+                    _ => a.2.total_cmp(&b.2),
+                });
+            let Some((f, w, _, _, _)) = best else {
                 break;
             };
             let (amr, _) = free.swap_remove(f);
@@ -582,7 +591,11 @@ impl Cell {
                 }
                 continue;
             }
-            if e < LOW && idle && !busy && !self.charging.contains(&c.object) {
+            if e < self.flow_cfg.amr_low_share()
+                && idle
+                && !busy
+                && !self.charging.contains(&c.object)
+            {
                 let nearest = chargers
                     .iter()
                     .filter_map(|s| {
@@ -1245,9 +1258,10 @@ impl Cell {
             if job.by == 3 {
                 if let (Some(_), None) = (job.handoff, job.docked) {
                     let places = places.get_or_init(|| self.stop_places(doc));
+                    let near_m = self.flow_cfg.amr_near_m();
                     let stop = job.robot.and_then(|r| {
                         let at = doc.world_transform(id_of(doc, r)?).translation;
-                        Self::nearest_stop(places, at)
+                        Self::nearest_stop_within(places, at, near_m)
                     });
                     // Whichever AMR is free, the nearest the robot's stop:
                     // the AMR drawn is the fleet's place in the picture.
@@ -1274,13 +1288,16 @@ impl Cell {
                         },
                         (Some(_), None) => {}
                         (None, _) => {
-                            self.flow_problem =
-                                Some("로봇 가까이(4 m)에 AMR 정지 위치가 없습니다".into());
+                            self.flow_problem = Some(format!(
+                                "로봇 가까이({near_m} m)에 AMR 정지 위치가 없습니다"
+                            ));
                         }
                     }
                 }
                 continue;
             }
+            let load_sec = self.flow_cfg.amr_load_sec();
+            let near_m = self.flow_cfg.amr_near_m();
             let next = match job.phase {
                 // By hand: the free person nearest the sender, of those who
                 // may carry it.
@@ -1325,13 +1342,14 @@ impl Cell {
                 Phase::Waiting => {
                     let places = places.get_or_init(|| self.stop_places(doc));
                     if self.stop_near_in(doc, places, job.from).is_none() {
-                        self.flow_problem =
-                            Some("AMR로 보내는 공정 가까이(4 m)에 AMR 정지 위치가 없습니다".into());
+                        self.flow_problem = Some(format!(
+                            "AMR로 보내는 공정 가까이({near_m} m)에 AMR 정지 위치가 없습니다"
+                        ));
                     }
                     continue;
                 }
                 Phase::Fetching if idle(self, job.amr.unwrap()) => {
-                    Phase::Loading(now + if hand { HAND } else { LOAD })
+                    Phase::Loading(now + if hand { HAND } else { load_sec })
                 }
                 Phase::Loading(until) if now >= until => {
                     if let Some(i) = self.part_index(job.part) {
@@ -1344,7 +1362,7 @@ impl Cell {
                     let places = places.get_or_init(|| self.stop_places(doc));
                     let toward = job.handoff.and_then(|r| {
                         let at = doc.world_transform(id_of(doc, r)?).translation;
-                        Self::nearest_stop(places, at)
+                        Self::nearest_stop_within(places, at, near_m)
                     });
                     let sent = if hand {
                         self.walk_to(doc, job.amr.unwrap(), job.to)
@@ -1353,10 +1371,9 @@ impl Cell {
                     } else {
                         match self.stop_near_in(doc, places, job.to) {
                             Some(stop) => self.send(doc, job.amr.unwrap(), stop),
-                            None => {
-                                Err("부품을 받을 공정 가까이(4 m)에 AMR 정지 위치가 없습니다"
-                                    .into())
-                            }
+                            None => Err(format!(
+                                "부품을 받을 공정 가까이({near_m} m)에 AMR 정지 위치가 없습니다"
+                            )),
                         }
                     };
                     if let Err(e) = sent {
@@ -1375,7 +1392,7 @@ impl Cell {
                     Phase::Waiting
                 }
                 Phase::Carrying if idle(self, job.amr.unwrap()) => {
-                    Phase::Unloading(now + if hand { HAND } else { LOAD })
+                    Phase::Unloading(now + if hand { HAND } else { load_sec })
                 }
                 Phase::Unloading(until) if now >= until => {
                     // Handed over: arrived where it goes, as a part carried

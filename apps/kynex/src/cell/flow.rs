@@ -78,6 +78,8 @@ pub struct Station {
     /// scrapped — its OEE.
     pub busy: f64,
     pub down: f64,
+    pub blocked: f64,
+    pub starved: f64,
     pub ideal_work: f64,
     pub current_ideal: f64,
     pub good: u64,
@@ -254,18 +256,41 @@ pub struct Settings {
     pub hours: f64,
     pub years: f64,
     pub margin: f64,
+    /// AMR fleet tuning: load/unload time (s, 0 = default LOAD 5 s), stop
+    /// service radius (m, 0 = default NEAR 4 m), low-battery return share
+    /// (0 = default LOW 0.2), and dispatch policy (0 = nearest, 1 = FIFO,
+    /// 2 = highest battery).
+    pub amr_load: f64,
+    pub amr_near: f64,
+    pub amr_low: f64,
+    pub amr_dispatch: u32,
 }
 
 impl Settings {
     pub fn of(v: &Value) -> Self {
-        let n = |k: &str| v[k].as_f64().unwrap_or(0.0).clamp(0.0, 1.0e6);
-        Self {
-            work: n("work"),
-            rest: n("rest"),
-            warmup: n("warmup"),
-            hours: n("hours"),
-            years: n("years"),
-            margin: n("margin"),
+        let mut s = Self::default();
+        s.update(v);
+        s
+    }
+
+    /// Applies any fields present in `v`, preserving existing values for omitted keys.
+    pub fn update(&mut self, v: &Value) {
+        let set_f = |slot: &mut f64, k: &str, hi: f64| {
+            if let Some(x) = v[k].as_f64().filter(|x| x.is_finite()) {
+                *slot = x.clamp(0.0, hi);
+            }
+        };
+        set_f(&mut self.work, "work", 1.0e6);
+        set_f(&mut self.rest, "rest", 1.0e6);
+        set_f(&mut self.warmup, "warmup", 1.0e6);
+        set_f(&mut self.hours, "hours", 1.0e6);
+        set_f(&mut self.years, "years", 1.0e6);
+        set_f(&mut self.margin, "margin", 1.0e9);
+        set_f(&mut self.amr_load, "amr_load", 600.0);
+        set_f(&mut self.amr_near, "amr_near", 50.0);
+        set_f(&mut self.amr_low, "amr_low", 0.95);
+        if let Some(d) = v["amr_dispatch"].as_f64().filter(|x| x.is_finite()) {
+            self.amr_dispatch = d.round().clamp(0.0, 2.0) as u32;
         }
     }
 
@@ -277,7 +302,38 @@ impl Settings {
             "hours": self.hours,
             "years": self.years,
             "margin": self.margin,
+            "amr_load": self.amr_load,
+            "amr_near": self.amr_near,
+            "amr_low": self.amr_low,
+            "amr_dispatch": self.amr_dispatch,
         })
+    }
+
+    /// AMR load/unload seconds: as configured, or the default [`fleet::LOAD`].
+    pub fn amr_load_sec(self) -> f64 {
+        if self.amr_load > 0.0 {
+            self.amr_load
+        } else {
+            fleet::LOAD
+        }
+    }
+
+    /// Max distance (metres) from a flow component to its AMR stop: as configured, or [`fleet::NEAR`].
+    pub fn amr_near_m(self) -> f64 {
+        if self.amr_near > 0.0 {
+            self.amr_near
+        } else {
+            fleet::NEAR
+        }
+    }
+
+    /// Low-battery charge share threshold: as configured, or [`fleet::LOW`].
+    pub fn amr_low_share(self) -> f64 {
+        if self.amr_low > 0.0 {
+            self.amr_low
+        } else {
+            fleet::LOW
+        }
     }
 
     /// Hours a year, years: as set, or 4000 and 5.
@@ -365,10 +421,12 @@ impl Cell {
             "stop" => {
                 self.flow_on = false;
                 self.belts_held = true;
+                self.flow_until = None;
             }
             "reset" => {
                 self.flow_on = false;
                 self.belts_held = true;
+                self.flow_until = None;
                 let gone: Vec<u64> = self
                     .parts
                     .iter()
@@ -419,6 +477,14 @@ impl Cell {
     pub(super) fn flow_clock(&self) -> f64 {
         let now = self.last_tick.unwrap_or(0.0);
         self.flow_start.map_or(0.0, |f| (now - f).max(0.0))
+    }
+
+    /// Sets the target duration (seconds from the current flow clock) after
+    /// which the flow stops automatically.
+    pub fn set_flow_until(&mut self, duration: f64) {
+        self.flow_until = Some(self.flow_clock() + duration.clamp(1.0, 86400.0 * 30.0));
+        self.roles_changed = true;
+        self.changed = true;
     }
 
     /// Whether the warm-up has ended since this was last asked: the figures
@@ -882,6 +948,16 @@ impl Cell {
         if !self.flow_on {
             return (false, false);
         }
+        if let Some(target) = self.flow_until {
+            if self.flow_clock() >= target {
+                self.flow_on = false;
+                self.belts_held = true;
+                self.flow_until = None;
+                self.roles_changed = true;
+                self.changed = true;
+                return (false, true);
+            }
+        }
         let now = self.last_tick.unwrap_or(0.0);
         let mut happened = false;
         // A station's door — a machine's, made a station — opens while a
@@ -951,6 +1027,8 @@ impl Cell {
                 for s in self.stations.values_mut() {
                     s.busy = 0.0;
                     s.down = 0.0;
+                    s.blocked = 0.0;
+                    s.starved = 0.0;
                     s.maint = 0.0;
                     s.rested = 0.0;
                     s.ideal_work = 0.0;
@@ -1313,6 +1391,13 @@ impl Cell {
             } else {
                 s.pm_in = None;
                 s.pm_until = None;
+            }
+            if s.down_until.is_none() && s.pm_until.is_none() && s.working.is_none() {
+                if !s.out.is_empty() {
+                    s.blocked += dt;
+                } else {
+                    s.starved += dt;
+                }
             }
             // The parts it would take: the first `takes` waiting; or, as an
             // assembly of the links into it, the first from each.
@@ -1960,6 +2045,24 @@ impl Cell {
                 + self.jobs.iter().filter(|j| j.from == c.object && j.by == 3 && j.amr.is_some() && !j.gripped).count(),
             "out": s.out.len(),
             "working": s.working.is_some(),
+            "setup": s.working.is_some() && s.setup_until.is_some_and(|until| now < until),
+            "state": if self.flow_on && self.flow_cfg.resting(self.flow_clock()) {
+                "rest"
+            } else if s.down_until.is_some() {
+                "down"
+            } else if s.pm_until.is_some() {
+                "maint"
+            } else if s.working.is_some() && s.setup_until.is_some_and(|until| now < until) {
+                "setup"
+            } else if s.working.is_some() {
+                "working"
+            } else if !s.out.is_empty() {
+                "blocked"
+            } else if self.flow_stats.from.is_some() {
+                "starved"
+            } else {
+                "idle"
+            },
             // In it now — waiting, at work and done —, and the most it may
             // hold at once.
             "inside": s.queue.len() + s.working.as_ref().map_or(0, |(_, p)| p.len()) + s.out.len(),
@@ -2126,6 +2229,8 @@ impl Cell {
             "bad": s.bad,
             "busy": share(s.busy),
             "down": share(s.down),
+            "blocked": share(s.blocked),
+            "starved": share(s.starved),
             "maint": s.maint,
         })
     }
@@ -2140,6 +2245,8 @@ impl Cell {
             // Run since the last reset: its figures are there to show.
             "started": st.from.is_some(),
             "elapsed": elapsed,
+            "clock": self.flow_clock(),
+            "until": self.flow_until,
             "sunk": st.sunk,
             "per_hour": if elapsed > 0.0 { st.sunk as f64 / elapsed * 3600.0 } else { 0.0 },
             "lead_mean": (st.sunk > 0).then(|| st.lead_sum / st.sunk as f64),

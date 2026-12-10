@@ -19,6 +19,7 @@ import { showMenu } from '/menu.js';
 import { mountHelp } from '/help.js';
 import { ChatPanel } from '/chat.js';
 import { SystemPanel, here } from '/system.js';
+import { TablePanel } from '/table.js';
 import { tFor, tr, getLang, setLang, translatePage } from './i18n.js';
 
 const t = tFor('page');
@@ -51,7 +52,7 @@ const BENCH = new URLSearchParams(location.search).has('bench');
 let benchStarted = false;
 let benchUpdates = 0;
 const collapsed = new Set();
-const view = { joints: false, wire: false, grid: true, labels: true, timeline: false, measure: false, interact: false };
+const view = { joints: false, wire: false, grid: true, labels: true, states: true, timeline: false, measure: false, interact: false };
 
 // ---- renderer, camera, lights ----------------------------------------------
 
@@ -253,6 +254,16 @@ const ACCENT = new THREE.Color(0xff8a3d);
 const CONTACT = new THREE.Color(0xff3b3b);
 // Equipment a link being drawn would land on.
 const LANDING = new THREE.Color(0x3fcf8e);
+// Live DES station state 3D color overlays: [color, blend].
+const STATE_TINT = {
+  working: [new THREE.Color(0x2fbf71), 0.36],
+  setup: [new THREE.Color(0xe8833a), 0.48],
+  blocked: [new THREE.Color(0xe0a43a), 0.50],
+  starved: [new THREE.Color(0x5a86b8), 0.34],
+  down: [new THREE.Color(0xe04848), 0.62],
+  maint: [new THREE.Color(0x4f8fd9), 0.45],
+};
+let stateTints = new Map(); // station/host root uid -> state string
 let contacted = new Set();
 // The parts' one material: each part's own colour is its instance colour,
 // and its own metallic and roughness its finish (see `finished`).
@@ -436,34 +447,39 @@ const running = () => !!timelinePanel.flowState?.on || robotPanel.going().length
 // Held where it is by the user: going on from there with Space.
 const paused = () => !!robotPanel.clock?.paused && running();
 
-// While a run is on, going or paused, the scene is watched, not changed:
-// nothing chosen, moved, placed, linked or taken away. 처음으로 (Home)
-// ends the run and gives it back. Whether a request was refused for it,
-// said once in a while, not at every click.
+// While a run is on, going or paused, equipment can be selected to inspect
+// live state (read-only), while scene edits remain locked until 정지(■) or
+// 처음으로(Home).
 let lockToldAt = 0;
 function refuseWhileRunning() {
   if (!running()) return false;
   const now = performance.now();
   if (now - lockToldAt > 2500) {
     lockToldAt = now;
-    toast(t('실행 중에는 선택·편집할 수 없습니다 · 정지(■) 또는 처음으로(Home)를 누르면 다시 됩니다'));
+    toast(t('실행 중에는 편집할 수 없습니다 · 정지(■) 또는 처음으로(Home)를 누르면 다시 됩니다'));
   }
   return true;
 }
-// A run begun: what was chosen let go, and every way of editing put away.
-// Looked at each frame, acted on only when it changes.
+// A run begun or ended: keep selection open in read-only mode, hide/restore
+// edit tools and gizmos. Looked at each frame, acted on only when it changes.
 let lockShown = false;
 function showLock() {
   const on = running();
   if (on === lockShown) return;
   lockShown = on;
   document.body.classList.toggle('run-locked', on);
-  if (!on) return;
-  libraryPanel.arm(null);
-  if (cellPanel.picking()) cellPanel.stopPicking();
-  if (cellPanel.linking()) cellPanel.stopLinking();
-  if (view.interact) setToggle('interact', false);
-  if (selected != null || group.size) select(null);
+  if (on) {
+    libraryPanel.arm(null);
+    if (cellPanel.picking()) cellPanel.stopPicking();
+    if (cellPanel.linking()) cellPanel.stopLinking();
+    if (view.interact) setToggle('interact', false);
+    if (group.size) setGroup([]);
+    libraryPanel.selectionChanged(null);
+  } else {
+    libraryPanel.selectionChanged(view.interact ? null : selected);
+  }
+  applyInspectorReadOnly(on);
+  if (!tablePanel.modal.hidden) tablePanel.render();
 }
 
 // An update has come, made at `t` by KYNEX's clock (or now, if it does not
@@ -896,6 +912,10 @@ function connect() {
     robotPanel.setCell(cell);
     plcPanel.setCell(cell);
     chatPanel.notify();
+    refreshStateTints();
+    updateValidationBadge();
+    if (selected != null && running()) applyInspectorReadOnly(true);
+    if (!tablePanel.modal.hidden && !tablePanel.dirty.size && !tablePanel.fleetDirty) tablePanel.render();
     freshStart();
   });
   // A page served by one KYNEX that reconnects to a newer one would read
@@ -1261,8 +1281,10 @@ document.querySelector('[data-toggle="arrows"]')?.classList.toggle('on', view.ar
 // And the contacts shown in red: not unless chosen.
 try {
   view.contacts = localStorage.getItem('kynex.contacts') === 'on';
+  view.states = localStorage.getItem('kynex.states') !== 'off';
 } catch {
   view.contacts = false;
+  view.states = true;
 }
 document.querySelector('[data-toggle="contacts"]')?.classList.toggle('on', view.contacts);
 robotPanel.showContacts = view.contacts;
@@ -1342,6 +1364,17 @@ const libraryPanel = new LibraryPanel({
   refuseWhileRunning: () => refuseWhileRunning(),
 });
 
+const tablePanel = new TablePanel({
+  cell: () => cellPanel.cell,
+  library: () => libraryPanel.library,
+  itemOf: (uid) => libraryPanel.itemOf(uid),
+  running,
+  select,
+  frame,
+  toast,
+  escapeHtml,
+});
+
 // Each side panel's pages: on the left the scene's tree and the library,
 // on the right the robots and the AI chat.
 for (const head of document.querySelectorAll('.panel-head.tabs')) {
@@ -1366,13 +1399,50 @@ document.getElementById('robots').addEventListener('dblclick', (e) => {
 
 // ---- selection --------------------------------------------------------------
 
-// A part's colour over its own: red in contact, orange selected.
+// A part's colour over its own: red in contact, orange selected, or live DES state tint.
 function tintOf(rec) {
   if (view.contacts && contacted.has(rec.uid)) return colorOf(rec).lerp(CONTACT, 0.75);
   if (dropTarget != null && underOf(rec.uid, dropTarget)) return colorOf(rec).lerp(LANDING, 0.6);
   if (selected === rec.uid) return colorOf(rec).lerp(ACCENT, 0.55);
   if (group.size && underGroup(rec.uid)) return colorOf(rec).lerp(ACCENT, 0.4);
+  if (view.states && stateTints.size && !isProduct(rec.uid)) {
+    for (let at = rec.uid, n = 0; at != null && n < 64; at = records.get(at)?.parent, n++) {
+      const st = stateTints.get(at);
+      if (st && STATE_TINT[st]) {
+        const [col, alpha] = STATE_TINT[st];
+        return colorOf(rec).lerp(col, alpha);
+      }
+    }
+  }
   return null;
+}
+
+// Recompute live station state tint map and re-tint only changed hierarchies.
+function refreshStateTints() {
+  const prev = stateTints;
+  const next = new Map();
+  const started = !!cellPanel.cell?.flow?.started;
+  if (view.states && started) {
+    const { states } = cellPanel.stationStateMap();
+    for (const [uid, info] of states) {
+      if (STATE_TINT[info.state]) next.set(uid, info.state);
+    }
+  }
+  const legend = document.getElementById('state-legend');
+  if (legend) legend.hidden = !(view.states && started && next.size > 0);
+  const dirtyRoots = new Set();
+  for (const [uid, st] of prev) if (next.get(uid) !== st) dirtyRoots.add(uid);
+  for (const [uid, st] of next) if (prev.get(uid) !== st) dirtyRoots.add(uid);
+  stateTints = next;
+  if (!dirtyRoots.size) return;
+  for (const uid of records.keys()) {
+    for (let at = uid, n = 0; at != null && n < 64; at = records.get(at)?.parent, n++) {
+      if (dirtyRoots.has(at)) {
+        highlight(uid);
+        break;
+      }
+    }
+  }
 }
 
 // Whether `uid` is in, or below, equipment of the group.
@@ -1427,19 +1497,16 @@ function setContacts(list) {
 }
 
 function select(uid, { frame: andFrame = false, keep = [] } = {}) {
-  // Nothing chosen while a run is on: only let go.
-  if (uid != null && refuseWhileRunning()) return;
   const was = selected;
   selected = uid != null && records.has(uid) ? uid : null;
-  // Anything chosen anew: the group goes, unless it is kept.
-  setGroup(keep);
+  // Anything chosen anew: the group goes, unless it is kept (no multi-select while running).
+  setGroup(running() ? [] : keep);
   // The selected part is kept whole and in view: see Batch.updateLevels.
   levelsDirty = true;
   if (was != null) highlight(was);
   if (selected != null) highlight(selected);
-  // The gizmo onto the equipment selected, or away; none while the parts
-  // themselves are dragged (the interact mode).
-  libraryPanel.selectionChanged(view.interact ? null : selected);
+  // The gizmo onto the equipment selected, or away; none while running or in interact mode.
+  libraryPanel.selectionChanged(view.interact || running() ? null : selected);
   document.querySelectorAll('.node.selected, .joint.selected').forEach((n) => n.classList.remove('selected'));
   if (selected != null) {
     revealInTree(selected);
@@ -1458,7 +1525,7 @@ const ROLE_LABEL = { joint: '관절', link: '링크', collision: '충돌', rig: 
 // The selected object, and what is below it, kept in the library as
 // equipment of the user's own (see library.rs, `save_custom`).
 document.getElementById('save-custom').addEventListener('click', async () => {
-  if (selected == null) return;
+  if (selected == null || refuseWhileRunning()) return;
   const name = prompt(t('내 장비 이름'), records.get(selected)?.name ?? '');
   if (!name) return;
   try {
@@ -1473,6 +1540,28 @@ document.getElementById('save-custom').addEventListener('click', async () => {
     toast(t('KYNEX에 요청하지 못했습니다: {error}', { error: err.message }));
   }
 });
+
+// Keep the inspector inspectable (including upstream/downstream jump buttons
+// and collapsible sections) while disabling all editing inputs during a run.
+function applyInspectorReadOnly(ro) {
+  const insp = document.getElementById('inspector');
+  if (!insp) return;
+  insp.classList.toggle('readonly', ro);
+  const tag = document.getElementById('insp-readonly');
+  if (tag) tag.hidden = !ro;
+  for (const el of insp.querySelectorAll('input, select, textarea, button')) {
+    if (el.id === 'insp-close' || el.dataset.select !== undefined || el.classList.contains('help-q')) continue;
+    if (ro) {
+      if (!el.disabled) {
+        el.dataset.roDisabled = '1';
+        el.disabled = true;
+      }
+    } else if (el.dataset.roDisabled === '1') {
+      delete el.dataset.roDisabled;
+      el.disabled = false;
+    }
+  }
+}
 
 function showInspector(uid) {
   const rec = records.get(uid);
@@ -1492,6 +1581,7 @@ function showInspector(uid) {
   // Placed equipment: its own section heads the inspector.
   document.getElementById('inspector').classList.toggle('is-item', !!libraryPanel.itemOf(uid));
   document.getElementById('inspector').hidden = false;
+  applyInspectorReadOnly(running());
 }
 document.getElementById('insp-close').addEventListener('click', () => select(null));
 
@@ -1998,12 +2088,21 @@ window.addEventListener('pointerup', (e) => {
   sceneMenu(e.clientX, e.clientY);
 });
 function sceneMenu(x, y) {
-  // A run on: only what changes the view, not the scene.
+  // A run on: view options and read-only selection, no scene edits.
   if (running()) {
-    return showMenu(x, y, [
+    const entries = [];
+    const under = partAt(x, y);
+    if (under) {
+      const item = libraryPanel.itemOf(under.uid);
+      const target = item?.root ?? under.uid;
+      entries.push({ label: t('선택 (상태 보기)'), run: () => select(target) }, { sep: true });
+    }
+    entries.push(
+      { label: view.states ? t('3D 설비 상태 색 숨기기') : t('3D 설비 상태 색 보이기'), hint: 'S', run: () => setToggle('states', !view.states) },
       { label: view.labels ? t('이름표 숨기기') : t('이름표 보이기'), hint: 'L', run: () => setToggle('labels', !view.labels) },
       { label: t('화면 맞춤'), hint: 'F', run: () => frame() },
-    ]);
+    );
+    return showMenu(x, y, entries);
   }
   const marker = markerAt(x, y);
   // A robot's sign, or the robot itself: its menu, before the arrows that
@@ -2142,10 +2241,19 @@ canvas.addEventListener('pointerup', (e) => {
   const marker = hits.find((h) => !isShape(h) && uidOf(h) != null);
   const shape = shapeHit(hits);
   const hit = marker && (!shape || marker.distance < shape.distance) ? marker : shape;
-  // A run on: measuring still, nothing else; a click on something says why.
+  // A run on: measuring still works, and clicking equipment/stops opens the
+  // inspector in read-only monitoring mode instead of refusing.
   if (running() && !view.measure) {
-    if (hit || markerAt(e.clientX, e.clientY)) refuseWhileRunning();
-    return;
+    const m = markerAt(e.clientX, e.clientY);
+    if (m?.stop != null) return select(m.stop);
+    if (!hit) return select(null);
+    const uid = uidOf(hit);
+    const item = libraryPanel.itemOf(uid);
+    if (e.altKey || !isShape(hit)) return select(uid);
+    if (item) return select(item.root);
+    let top = uid;
+    for (let at = records.get(uid)?.parent, n = 0; at != null && n < 64; at = records.get(at)?.parent, n++) top = at;
+    return select(top);
   }
   // An AMR stop badge, flow arrow, or lane: chosen directly on click.
   if (!view.measure && !cellPanel.picking()) {
@@ -2373,6 +2481,12 @@ function setToggle(name, on) {
   if (name === 'grid') grid.visible = on;
   if (name === 'labels') cellPanel.setLabels(on);
   if (name === 'arrows') cellPanel.setArrows(on);
+  if (name === 'states') {
+    try {
+      localStorage.setItem('kynex.states', on ? 'on' : 'off');
+    } catch {}
+    refreshStateTints();
+  }
   if (name === 'contacts') {
     try {
       localStorage.setItem('kynex.contacts', on ? 'on' : 'off');
@@ -2487,6 +2601,7 @@ function viewMenu(b) {
     { title: t('보기') },
     item('arrows', t('공정 흐름 화살표'), 'A'),
     item('labels', t('이름표·가동률'), 'L'),
+    item('states', t('3D 설비 상태 색'), 'S'),
     item('contacts', t('충돌 표시'), 'K'),
     item('grid', t('그리드'), 'G'),
     { sep: true },
@@ -2501,6 +2616,9 @@ function toolsMenu(b) {
     { label: t('측정'), hint: 'M', checked: !!view.measure, run: () => setToggle('measure', !view.measure) },
     { label: t('상호작용 (문·관절 끌기)'), hint: 'I', checked: !!view.interact, run: () => setToggle('interact', !view.interact) },
     { sep: true },
+    { label: t('설비 파라미터 표'), run: () => tablePanel.open() },
+    { label: t('모델 검증'), run: () => openValidation(false) },
+    { sep: true },
     { label: t('배치 보고서 (인쇄·PDF)'), run: () => report() },
     { label: recording ? t('화면 녹화 끝 (내려받기)') : t('화면 녹화 시작'), checked: !!recording, run: () => record(b) },
     { sep: true },
@@ -2510,6 +2628,7 @@ function toolsMenu(b) {
         projectPanel.panel.hidden = true;
         floorPanel.panel.hidden = true;
         systemPanel.panel.hidden = true;
+        validatePanel.hidden = true;
         plcPanel.toggle();
       },
     },
@@ -2517,9 +2636,58 @@ function toolsMenu(b) {
       projectPanel.panel.hidden = true;
       floorPanel.panel.hidden = true;
       plcPanel.panel.hidden = true;
+      validatePanel.hidden = true;
     }),
   ]);
 }
+
+const validatePanel = document.getElementById('validate-panel');
+function updateValidationBadge() {
+  const dot = document.getElementById('val-dot');
+  if (!dot) return;
+  const { errors, warnings } = cellPanel.validateModel();
+  dot.hidden = errors.length === 0 && warnings.length === 0;
+  dot.classList.toggle('err', errors.length > 0);
+  dot.classList.toggle('warn', errors.length === 0 && warnings.length > 0);
+}
+function openValidation(fromRun = false) {
+  projectPanel.panel.hidden = true;
+  floorPanel.panel.hidden = true;
+  plcPanel.panel.hidden = true;
+  systemPanel.panel.hidden = true;
+  const { errors, warnings } = cellPanel.validateModel();
+  const list = document.getElementById('validate-list');
+  const summary = document.getElementById('validate-summary');
+  const actions = document.getElementById('validate-actions');
+  const all = [...errors, ...warnings];
+  if (!all.length) {
+    summary.textContent = t('이상 없음');
+    list.innerHTML = `<p class="val-ok">${escapeHtml(t('✓ 공정 흐름 연결과 설비 설정에 문제가 없습니다'))}</p>`;
+  } else {
+    summary.textContent = t('오류 {err}건 · 경고 {warn}건', { err: errors.length, warn: warnings.length });
+    list.innerHTML = all
+      .map(
+        (it) =>
+          `<div class="val-item ${it.level}"${it.object ? ` data-val-uid="${escapeHtml(it.object)}"` : ''}>
+            <span class="val-badge">${it.level === 'error' ? t('오류') : t('경고')}</span>
+            <div class="val-text"><b>${escapeHtml(it.title)}</b><small>${escapeHtml(it.detail)}</small></div>
+          </div>`,
+      )
+      .join('');
+  }
+  actions.hidden = !(fromRun && all.length);
+  validatePanel.hidden = false;
+}
+document.getElementById('validate-close')?.addEventListener('click', () => (validatePanel.hidden = true));
+document.getElementById('validate-run-anyway')?.addEventListener('click', () => {
+  validatePanel.hidden = true;
+  playPause(true);
+});
+document.getElementById('validate-list')?.addEventListener('click', (e) => {
+  const uid = e.target.closest('[data-val-uid]')?.dataset.valUid;
+  if (!uid) return;
+  select(uid, { frame: true });
+});
 
 document.querySelector('.toolbar').addEventListener('click', (e) => {
   const b = e.target.closest('button');
@@ -2528,10 +2696,16 @@ document.querySelector('.toolbar').addEventListener('click', (e) => {
   if (['undo', 'redo', 'link', 'floor'].includes(b.dataset.action) && refuseWhileRunning()) return;
   if (b.dataset.action === 'view-menu') viewMenu(b);
   if (b.dataset.action === 'tools-menu') toolsMenu(b);
+  if (b.dataset.action === 'table') tablePanel.open();
+  if (b.dataset.action === 'validate') {
+    if (!validatePanel.hidden) validatePanel.hidden = true;
+    else openValidation(false);
+  }
   if (b.dataset.action === 'project') {
     plcPanel.panel.hidden = true;
     floorPanel.panel.hidden = true;
     systemPanel.panel.hidden = true;
+    validatePanel.hidden = true;
     projectPanel.toggle();
   }
   if (b.dataset.action === 'link') {
@@ -2542,6 +2716,7 @@ document.querySelector('.toolbar').addEventListener('click', (e) => {
     plcPanel.panel.hidden = true;
     projectPanel.panel.hidden = true;
     systemPanel.panel.hidden = true;
+    validatePanel.hidden = true;
     floorPanel.toggle();
   }
   if (b.dataset.action === 'reset-run') resetRun();
@@ -2581,14 +2756,14 @@ function setHistory(h) {
 // The panels over the toolbar — projects, the site's drawing, the PLC —
 // close when something outside them is clicked (but their own button,
 // which toggles them), or on Esc, before Esc does anything else.
-const toolbarPanels = () => [projectPanel.panel, floorPanel.panel, plcPanel.panel, systemPanel.panel];
+const toolbarPanels = () => [projectPanel.panel, floorPanel.panel, plcPanel.panel, systemPanel.panel, validatePanel];
 document.addEventListener(
   'pointerdown',
   (e) => {
     if (e.target.closest('.modal')) return;
     for (const panel of toolbarPanels()) {
       if (panel.hidden || panel.contains(e.target)) continue;
-      const own = { 'project-panel': 'project', 'floor-panel': 'floor', 'plc-panel': 'plc' }[panel.id];
+      const own = { 'project-panel': 'project', 'floor-panel': 'floor', 'plc-panel': 'plc', 'validate-panel': 'validate' }[panel.id];
       if (e.target.closest(`.toolbar [data-action="${own}"]`)) continue;
       panel.hidden = true;
     }
@@ -2598,7 +2773,14 @@ document.addEventListener(
 window.addEventListener(
   'keydown',
   (e) => {
-    if (e.key !== 'Escape' || document.querySelector('.modal:not([hidden])')) return;
+    if (e.key !== 'Escape') return;
+    if (!tablePanel.modal.hidden) {
+      tablePanel.close();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (document.querySelector('.modal:not([hidden])')) return;
     const open = toolbarPanels().filter((p) => !p.hidden);
     if (!open.length) return;
     for (const p of open) p.hidden = true;
@@ -2637,10 +2819,27 @@ window.addEventListener('keydown', (e) => {
 // Space: what is going paused, kept as it is; paused, going on from there;
 // nothing going, the process flow and every robot with a program set going.
 // (처음으로 puts it all back as it was before the run.)
-function playPause() {
+function playPause(force = false) {
   if (running()) return clockOp(paused() ? 'resume' : 'pause');
   const flows = (cellPanel.cell.components ?? []).some((c) => c.flow);
-  if (flows) timelinePanel.flowOp('start');
+  if (flows && !force) {
+    const { errors, warnings } = cellPanel.validateModel();
+    if (errors.length) {
+      openValidation(true);
+      toast(t('실행 전 확인이 필요한 오류 {n}건이 있습니다', { n: errors.length }));
+      return;
+    }
+    if (warnings.length) {
+      toast(t('모델 검증 경고 {n}건 · 툴바의 ⚠ 버튼에서 확인할 수 있습니다', { n: warnings.length }));
+    }
+  }
+  const duration = Number(document.getElementById('run-target')?.value || 0);
+  if (flows) {
+    timelinePanel.flowOp('start', duration);
+    if (duration > 0) {
+      toast(t('목표 시간 {h}시간 실행 시작 (도달 시 자동 정지)', { h: duration / 3600 }));
+    }
+  }
   const robots = robotPanel.playAll(true);
   // Going or stopped, the run badge says so: only nothing to run is told.
   if (!flows && !robots) toast(t('실행할 공정 흐름도, 프로그램이 있는 로봇도 없습니다'));
@@ -2763,6 +2962,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'w') setToggle('wire', !view.wire);
   else if (k === 'g') setToggle('grid', !view.grid);
   else if (k === 'l') setToggle('labels', !view.labels);
+  else if (k === 's') setToggle('states', !view.states);
   else if (k === 'a') setToggle('arrows', !view.arrows);
   else if (k === 'k') setToggle('contacts', !view.contacts);
   else if (k === 'home') resetRun();
@@ -3117,16 +3317,35 @@ function updateXray(now) {
 }
 const _xm = new THREE.Matrix4();
 
-// The run button: ▶ while nothing runs, ■ while something does, and the
-// clock's speed beside it when it is not 1×. Looked at each frame, drawn
-// only when it changes.
+// Format seconds as HH:MM:SS for the top simulation clock HUD.
+function fmtHudClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+// The run button: ▶ while nothing runs, ■ while something does, the
+// clock's speed, target duration, and live KPI readout. Looked at each frame,
+// drawn only when it changes.
 let playShown = '';
 function showPlay() {
   const active = running();
   const held = paused();
   const on = active && !held;
   const speed = robotPanel.clock?.speed ?? 1;
-  const key = `${active}|${on}|${held}|${speed}`;
+  const flow = timelinePanel.flowState;
+  const showKpi = !!(flow?.started || active);
+  const clockSec = flow?.clock ?? flow?.elapsed ?? timelinePanel.data?.elapsed ?? 0;
+  const untilSec = flow?.until ?? null;
+  const sunk = flow?.sunk ?? timelinePanel.data?.parts ?? 0;
+  const wip = flow?.wip ?? 0;
+  const rate = flow?.per_hour ?? timelinePanel.data?.per_hour ?? 0;
+  const kpiText = showKpi
+    ? `${fmtHudClock(clockSec)}${untilSec != null ? ` / ${fmtHudClock(untilSec)}` : ''} · ${t('완성')} ${sunk} · WIP ${wip} · ${rate.toFixed(1)}/h`
+    : '';
+  const key = `${active}|${on}|${held}|${speed}|${kpiText}`;
   if (key === playShown) return;
   playShown = key;
   // The badge over the view: the one run control.
@@ -3140,6 +3359,13 @@ function showPlay() {
   const sp = badge.querySelector('.run-speed');
   sp.textContent = `${speed}×`;
   sp.classList.toggle('fast', speed !== 1);
+  const targetSel = document.getElementById('run-target');
+  if (targetSel) targetSel.disabled = active;
+  const kpiEl = document.getElementById('run-kpi');
+  if (kpiEl) {
+    kpiEl.hidden = !kpiText;
+    kpiEl.textContent = kpiText;
+  }
 }
 document.getElementById('run-badge')?.addEventListener('click', (e) => {
   const act = e.target.closest('[data-run]')?.dataset.run;

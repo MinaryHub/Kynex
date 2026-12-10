@@ -81,7 +81,16 @@ export class LibraryPanel {
     this.library = { templates: [], items: [] };
     this.thumbs = new Map();
     this.list = document.getElementById('library-list');
+    this.searchInput = document.getElementById('lib-search');
     this.box = document.getElementById('insp-item');
+    this.collapsedGroups = new Set();
+    try {
+      const saved = JSON.parse(localStorage.getItem('kynex.libGroups') || '[]');
+      if (Array.isArray(saved)) saved.forEach((g) => this.collapsedGroups.add(g));
+    } catch {}
+    if (this.searchInput) {
+      this.searchInput.addEventListener('input', () => this.renderList());
+    }
     // A template picked to be placed with the next click on the scene.
     this.armed = null;
     // One move on its way at a time; the newest waits.
@@ -192,6 +201,17 @@ export class LibraryPanel {
       if (key) e.dataTransfer.setData('text/kynex-template', key);
     });
     this.list.addEventListener('click', (e) => {
+      const groupHead = e.target.closest('.lib-group[data-group]');
+      if (groupHead) {
+        const g = groupHead.dataset.group;
+        if (this.collapsedGroups.has(g)) this.collapsedGroups.delete(g);
+        else this.collapsedGroups.add(g);
+        try {
+          localStorage.setItem('kynex.libGroups', JSON.stringify([...this.collapsedGroups]));
+        } catch {}
+        this.renderList();
+        return;
+      }
       const gone = e.target.closest('[data-delete-custom]')?.dataset.deleteCustom;
       if (gone) {
         e.stopPropagation();
@@ -597,30 +617,49 @@ export class LibraryPanel {
 
   renderList() {
     const { escapeHtml } = this.ctx;
+    const q = (this.searchInput?.value ?? '').trim().toLowerCase();
+    const matches = (name, group = '') => {
+      if (!q) return true;
+      const hay = `${name} ${tr(name)} ${group} ${tr(group)}`.toLowerCase();
+      return hay.includes(q);
+    };
     const groups = new Map();
     for (const tpl of this.library.templates) {
+      if (!matches(tpl.name, tpl.group)) continue;
       if (!groups.has(tpl.group)) groups.set(tpl.group, []);
       groups.get(tpl.group).push(tpl);
     }
     let html = '';
     for (const [group, list] of groups) {
-      html += `<li class="lib-group">${escapeHtml(tr(group))}</li><li class="lib-grid">`;
-      for (const tpl of list) {
-        const thumb = this.thumbs.get(tpl.key);
-        html += `<div class="lib-template${tpl.key === this.armed ? ' armed' : ''}" draggable="true" data-template="${escapeHtml(tpl.key)}" title="${escapeHtml(tr(tpl.name))} · ${escapeHtml(t('장면으로 끌어 놓거나, 누른 뒤 장면을 누르세요'))}">
-          ${thumb ? `<img class="lib-thumb" src="${thumb}" alt="" draggable="false">` : '<span class="lib-thumb"></span>'}
-          <span class="lib-name">${escapeHtml(tr(tpl.name))}</span>
-          ${tpl.custom ? `<button class="lib-del" data-delete-custom="${escapeHtml(tpl.key)}" title="${escapeHtml(t('내 장비에서 지우기'))}">✕</button>` : ''}
-        </div>`;
+      const folded = !q && this.collapsedGroups.has(group);
+      html += `<li class="lib-group${folded ? ' folded' : ''}" data-group="${escapeHtml(group)}"><span class="lib-chev">${folded ? '▸' : '▾'}</span><span>${escapeHtml(tr(group))}</span><span class="lib-count">${list.length}</span></li>`;
+      if (!folded) {
+        html += '<li class="lib-grid">';
+        for (const tpl of list) {
+          const thumb = this.thumbs.get(tpl.key);
+          html += `<div class="lib-template${tpl.key === this.armed ? ' armed' : ''}" draggable="true" data-template="${escapeHtml(tpl.key)}" title="${escapeHtml(tr(tpl.name))} · ${escapeHtml(t('장면으로 끌어 놓거나, 누른 뒤 장면을 누르세요'))}">
+            ${thumb ? `<img class="lib-thumb" src="${thumb}" alt="" draggable="false">` : '<span class="lib-thumb"></span>'}
+            <span class="lib-name">${escapeHtml(tr(tpl.name))}</span>
+            ${tpl.custom ? `<button class="lib-del" data-delete-custom="${escapeHtml(tpl.key)}" title="${escapeHtml(t('내 장비에서 지우기'))}">✕</button>` : ''}
+          </div>`;
+        }
+        html += '</li>';
       }
-      html += '</li>';
     }
-    if (this.library.items.length) {
-      html += `<li class="lib-group">${escapeHtml(t('배치된 장비'))}</li>`;
-      for (const i of this.library.items) {
-        const marks = `${i.locked ? '🔒 ' : ''}${this.hidden.has(i.id) ? '◌ ' : ''}`;
-        html += `<li class="lib-item${this.hidden.has(i.id) ? ' hidden-item' : ''}" data-item="${i.id}">${marks}${escapeHtml(tr(i.name))}</li>`;
+    const items = this.library.items.filter((i) => matches(i.name));
+    if (items.length) {
+      const placedKey = '__placed__';
+      const folded = !q && this.collapsedGroups.has(placedKey);
+      html += `<li class="lib-group${folded ? ' folded' : ''}" data-group="${placedKey}"><span class="lib-chev">${folded ? '▸' : '▾'}</span><span>${escapeHtml(t('배치된 장비'))}</span><span class="lib-count">${items.length}</span></li>`;
+      if (!folded) {
+        for (const i of items) {
+          const marks = `${i.locked ? '🔒 ' : ''}${this.hidden.has(i.id) ? '◌ ' : ''}`;
+          html += `<li class="lib-item${this.hidden.has(i.id) ? ' hidden-item' : ''}" data-item="${i.id}">${marks}${escapeHtml(tr(i.name))}</li>`;
+        }
       }
+    }
+    if (!html && q) {
+      html = `<li class="muted pad">${escapeHtml(t('일치하는 장비가 없습니다'))}</li>`;
     }
     this.list.innerHTML = html;
     this.markGroup();

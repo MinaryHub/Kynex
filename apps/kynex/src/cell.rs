@@ -1414,6 +1414,8 @@ pub struct Cell {
     warmed: bool,
     just_warmed: bool,
     flow_start: Option<f64>,
+    /// Target flow clock time (seconds from start) at which the flow stops automatically.
+    flow_until: Option<f64>,
     /// The lanes between stops, both ways; the stop each AMR holds; the
     /// parts AMRs are to carry (see `fleet`).
     lanes: BTreeMap<u64, Vec<u64>>,
@@ -3355,7 +3357,18 @@ impl Cell {
                 if let Some(seed) = req["seed"].as_u64() {
                     self.seed_flow(seed);
                 }
-                self.flow(req["action"].as_str().unwrap_or(""))?
+                let action = req["action"].as_str().unwrap_or("");
+                self.flow(action)?;
+                if action == "start" {
+                    if let Some(d) = req["duration"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        self.set_flow_until(d);
+                    } else if req["duration"].is_number() || req["duration"].is_null() {
+                        self.flow_until = None;
+                    }
+                }
             }
             "amr_lanes" => {
                 let next = req["next"]
@@ -3576,7 +3589,7 @@ impl Cell {
                 self.changed = true;
             }
             "flow_settings" => {
-                self.flow_cfg = flow::Settings::of(&req);
+                self.flow_cfg.update(&req);
                 self.roles_changed = true;
                 self.changed = true;
             }

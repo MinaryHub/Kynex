@@ -136,6 +136,8 @@ fn asset_suffix() -> Option<&'static str> {
         Some("-linux-x64.tar.gz")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("-macos-arm64.tar.gz")
+    } else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+        Some("-android-arm64.apk")
     } else {
         None
     }
@@ -145,6 +147,9 @@ fn asset_suffix() -> Option<&'static str> {
 fn asset_name(v: &str, kind: Kind) -> Option<String> {
     if kind == Kind::Setup {
         return Some(format!("KYNEX-{v}-setup.exe"));
+    }
+    if kind == Kind::Manual && cfg!(all(windows, target_arch = "x86_64")) {
+        return Some(format!("KYNEX-{v}.msi"));
     }
     asset_suffix().map(|s| format!("KYNEX-{v}{s}"))
 }
@@ -166,6 +171,8 @@ pub struct Release {
     /// Its page on GitHub.
     pub page: String,
     pub asset: Option<Asset>,
+    /// Optional `SHA256SUMS.txt` asset URL when GitHub omits `digest`.
+    pub sums_url: Option<String>,
 }
 
 /// The release GitHub's API describes in `v`, with its file for `kind`.
@@ -173,7 +180,8 @@ fn parse_release(v: &Value, kind: Kind) -> Result<Release, String> {
     let tag = v["tag_name"].as_str().ok_or("릴리스에 버전이 없습니다")?;
     let version = Version::parse(tag).ok_or_else(|| format!("알 수 없는 버전: {tag}"))?;
     let wanted = asset_name(&version.to_string(), kind);
-    let asset = v["assets"].as_array().and_then(|list| {
+    let assets = v["assets"].as_array();
+    let asset = assets.and_then(|list| {
         list.iter()
             .find(|a| wanted.as_deref().is_some_and(|w| a["name"] == w))
             .and_then(|a| {
@@ -188,6 +196,12 @@ fn parse_release(v: &Value, kind: Kind) -> Result<Release, String> {
                 })
             })
     });
+    let sums_url = assets.and_then(|list| {
+        list.iter()
+            .find(|a| a["name"] == "SHA256SUMS.txt")
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(str::to_string)
+    });
     Ok(Release {
         version,
         page: v["html_url"]
@@ -195,7 +209,28 @@ fn parse_release(v: &Value, kind: Kind) -> Result<Release, String> {
             .map(str::to_string)
             .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest")),
         asset,
+        sums_url,
     })
+}
+
+/// Finds `file_name`'s 64-hex SHA-256 in a `sha256sum`-formatted manifest.
+fn parse_sha256sums(text: &str, file_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.len() < 66 {
+            continue;
+        }
+        let (hash, rest) = line.split_at(64);
+        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = rest.trim_start().trim_start_matches('*');
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if base == file_name {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Where downloads are kept until installed.
@@ -203,19 +238,54 @@ fn updates_dir() -> PathBuf {
     crate::paths::app_dir().join("updates")
 }
 
+/// Loopback HTTPS helper supplied by the Android host (`MainActivity`), where
+/// `curl` is not part of the OS sandbox.
+fn fetch_via_helper(addr: &str, url: &str, path: &Path, seconds: u32) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let timeout = Duration::from_secs(u64::from(seconds).max(30));
+    let mut stream = TcpStream::connect(addr)
+        .map_err(|e| format!("네트워크 도우미에 연결하지 못했습니다: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(format!("{seconds} {url}\n").as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("내려받기 요청을 보내지 못했습니다: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader
+        .read_line(&mut status)
+        .map_err(|e| format!("내려받지 못했습니다: {e}"))?;
+    let status = status.trim_end_matches(['\r', '\n']);
+    if status != "OK" {
+        let msg = status.strip_prefix("ERR ").unwrap_or(status);
+        return Err(format!("내려받지 못했습니다: {msg}"));
+    }
+    let mut out = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::copy(&mut reader, &mut out).map_err(|e| format!("내려받지 못했습니다: {e}"))?;
+    Ok(())
+}
+
 /// `url` fetched into `path`, in at most `seconds`.
 fn fetch(url: &str, path: &Path, seconds: u32) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    if let Ok(helper) = std::env::var("KYNEX_HTTP_HELPER") {
+        if !helper.trim().is_empty() {
+            return fetch_via_helper(helper.trim(), url, path, seconds);
+        }
+    }
+    let ua = concat!("KYNEX/", env!("KYNEX_VERSION"));
+    let accept = "Accept: application/vnd.github+json, application/octet-stream";
     let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     curl.args(["-fsSL", "--retry", "2", "--connect-timeout", "20"])
         .args(["--max-time", &seconds.to_string()])
-        .args(["-A", concat!("KYNEX/", env!("KYNEX_VERSION"))])
-        .args([
-            "-H",
-            "Accept: application/vnd.github+json, application/octet-stream",
-        ])
+        .args(["-A", ua])
+        .args(["-H", accept])
         .arg("-o")
         .arg(path)
         .arg(url);
@@ -250,7 +320,54 @@ fn fetch(url: &str, path: &Path, seconds: u32) -> Result<(), String> {
                 Err(e) => Err(format!("내려받지 못했습니다: {e}")),
             }
         }
-        Err(e) => Err(format!("curl을 실행하지 못했습니다: {e}")),
+        // Unix desktops without `curl` (e.g. fresh Ubuntu): `wget`, then `python3`.
+        Err(curl_err) => {
+            let mut wget = Command::new("wget");
+            wget.args(["-q", "--tries=3"])
+                .args(["--timeout", &seconds.min(60).to_string()])
+                .args(["-U", ua])
+                .args(["--header", accept])
+                .arg("-O")
+                .arg(path)
+                .arg(url);
+            match wget.output() {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(format!(
+                        "내려받지 못했습니다: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Err(_) => {}
+            }
+            let py_script = "\
+import os, shutil, urllib.request
+req = urllib.request.Request(
+    os.environ['KYNEX_FETCH_URL'],
+    headers={
+        'User-Agent': os.environ['KYNEX_FETCH_UA'],
+        'Accept': 'application/vnd.github+json, application/octet-stream',
+    },
+)
+with urllib.request.urlopen(req, timeout=int(os.environ['KYNEX_FETCH_SEC'])) as r, \
+     open(os.environ['KYNEX_FETCH_TO'], 'wb') as f:
+    shutil.copyfileobj(r, f)";
+            let mut py = Command::new("python3");
+            py.args(["-c", py_script])
+                .env("KYNEX_FETCH_URL", url)
+                .env("KYNEX_FETCH_TO", path)
+                .env("KYNEX_FETCH_UA", ua)
+                .env("KYNEX_FETCH_SEC", seconds.to_string());
+            match py.output() {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!(
+                    "내려받지 못했습니다: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                Err(_) => Err(format!("curl을 실행하지 못했습니다: {curl_err}")),
+            }
+        }
     }
 }
 
@@ -306,6 +423,23 @@ fn verify(path: &Path, size: u64, sha256: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves `asset`'s SHA-256 from GitHub's `digest` field, falling back to
+/// `SHA256SUMS.txt` attached to the release when `digest` is absent.
+fn resolve_sha256(release: &Release, asset: &Asset) -> Option<String> {
+    if let Some(sha) = &asset.sha256 {
+        return Some(sha.clone());
+    }
+    let sums_url = release.sums_url.as_deref()?;
+    if !sums_url.starts_with("https://") {
+        return None;
+    }
+    let tmp = updates_dir().join(format!("SHA256SUMS-{}.txt", std::process::id()));
+    fetch(sums_url, &tmp, 30).ok()?;
+    let text = std::fs::read_to_string(&tmp).ok();
+    let _ = std::fs::remove_file(&tmp);
+    parse_sha256sums(text.as_deref()?, &asset.name)
+}
+
 /// The release's file, fetched and checked: where it is. Kept as the update
 /// to install when KYNEX next starts.
 pub fn download(release: &Release, kind: Kind) -> Result<PathBuf, String> {
@@ -316,9 +450,10 @@ pub fn download(release: &Release, kind: Kind) -> Result<PathBuf, String> {
     if !asset.url.starts_with("https://") {
         return Err("릴리스 파일 주소가 HTTPS가 아닙니다".into());
     }
+    let sha256 = resolve_sha256(release, asset);
     let dir = updates_dir();
     let path = dir.join(&asset.name);
-    if verify(&path, asset.size, asset.sha256.as_deref()).is_err() {
+    if verify(&path, asset.size, sha256.as_deref()).is_err() {
         // Older downloads are of no more use; one under way elsewhere is
         // left to finish.
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -331,7 +466,7 @@ pub fn download(release: &Release, kind: Kind) -> Result<PathBuf, String> {
         }
         let part = dir.join(format!("{}.{}.part", asset.name, std::process::id()));
         fetch(&asset.url, &part, 1800)?;
-        if let Err(e) = verify(&part, asset.size, asset.sha256.as_deref()) {
+        if let Err(e) = verify(&part, asset.size, sha256.as_deref()) {
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
@@ -342,20 +477,23 @@ pub fn download(release: &Release, kind: Kind) -> Result<PathBuf, String> {
         "file": path.display().to_string(),
         "kind": kind.name(),
         "size": asset.size,
-        "sha256": asset.sha256,
+        "sha256": sha256,
     });
     let _ = std::fs::write(dir.join("pending.json"), pending.to_string());
     Ok(path)
 }
 
 /// Installs the update in `file` (as `kind`), and ends this KYNEX for it;
-/// `relaunch`: KYNEX started again after, with the same arguments. Returns
+/// `relaunch`: KYNEX started again after, with the same arguments;
+/// `wait_for_page`: wait briefly so an HTTP answer can leave first. Returns
 /// only if it could not.
-pub fn install_and_exit(file: &Path, kind: Kind, relaunch: bool) -> String {
+pub fn install_and_exit(file: &Path, kind: Kind, relaunch: bool, wait_for_page: bool) -> String {
     match install(file, kind, relaunch) {
         Ok(()) => {
-            // The page's answer on its way first.
-            std::thread::sleep(Duration::from_millis(400));
+            if wait_for_page {
+                // The page's answer on its way first.
+                std::thread::sleep(Duration::from_millis(400));
+            }
             std::process::exit(0);
         }
         Err(e) => e,
@@ -424,25 +562,16 @@ fn command_line(exe: &Path) -> String {
 }
 
 /// Set for a KYNEX started again by an update: the port the one before it
-/// served on.
+/// served on (`0` when restarted from `on_start` before any viewer opened).
 const RELAUNCHED: &str = "KYNEX_RELAUNCHED";
 
-/// Whether this KYNEX was started again by an update — so it opens no
-/// browser, the page there reconnecting by itself —, having waited until
-/// the KYNEX before it has ended (its port free: its project let go too).
-pub fn relaunched() -> bool {
-    static ASKED: AtomicBool = AtomicBool::new(false);
-    static WAS: AtomicBool = AtomicBool::new(false);
-    if ASKED.swap(true, Ordering::SeqCst) {
-        return WAS.load(Ordering::SeqCst);
-    }
-    let Some(port) = std::env::var(RELAUNCHED)
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-    else {
+/// Waits for the previous KYNEX instance to release its port and files, and
+/// returns whether a viewer was already open (`port != 0`) so `--open`
+/// should be suppressed.
+fn handle_relaunch_port(port: Option<u16>) -> bool {
+    let Some(port) = port else {
         return false;
     };
-    WAS.store(true, Ordering::SeqCst);
     if port != 0 {
         for _ in 0..300 {
             if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -450,19 +579,52 @@ pub fn relaunched() -> bool {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // Its files let go as it ended.
+        std::thread::sleep(Duration::from_millis(300));
+        true
+    } else {
+        // Restarted during `on_start()` before any port or browser opened:
+        // let the parent process finish exiting, then still open the viewer.
+        std::thread::sleep(Duration::from_millis(300));
+        false
     }
-    // Its files let go as it ended.
-    std::thread::sleep(Duration::from_millis(300));
-    true
+}
+
+/// Whether this KYNEX was started again by an update while a viewer was
+/// already open — so it opens no duplicate browser tab, the page there
+/// reconnecting by itself —, having waited until the KYNEX before it has
+/// ended (its port free: its project let go too).
+pub fn relaunched() -> bool {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static WAS: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::SeqCst) {
+        return WAS.load(Ordering::SeqCst);
+    }
+    let port = std::env::var(RELAUNCHED)
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok());
+    let suppress_open = handle_relaunch_port(port);
+    WAS.store(suppress_open, Ordering::SeqCst);
+    suppress_open
 }
 
 /// The new setup, silent, over this KYNEX once it has ended; then KYNEX
-/// again. Through `cmd`, which outlives this KYNEX and waits for the setup.
+/// again. Through `cmd`, which waits ~1s for this KYNEX (and WebView2) to
+/// exit cleanly before Inno Setup touches the program files.
 #[cfg(windows)]
 fn run_setup(file: &Path, exe: &Path, relaunch: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    let dir = exe.parent();
+    let scope = if dir.is_some_and(writable) {
+        " /CURRENTUSER"
+    } else {
+        ""
+    };
+    let dir_arg = dir
+        .map(|d| format!(" /DIR=\"{}\"", d.display().to_string().replace('"', "")))
+        .unwrap_or_default();
     let mut line = format!(
-        "\"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-",
+        "ping -n 2 127.0.0.1 >nul & \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-{scope}{dir_arg}",
         file.display().to_string().replace('"', "")
     );
     if relaunch {
@@ -487,7 +649,8 @@ fn run_setup(_file: &Path, _exe: &Path, _relaunch: bool) -> Result<(), String> {
 
 /// The programs in the release's `file` (zip or tar.gz) put in place of
 /// those in `dir`. A running program is renamed out of the way first
-/// (`.old`, removed when KYNEX next starts), which Windows allows.
+/// (`.old`, removed when KYNEX next starts), which Windows allows and keeps
+/// macOS from invalidating a mapped executable's vnode signature cache.
 fn replace_programs(file: &Path, dir: &Path) -> Result<(), String> {
     let names: &[&str] = if cfg!(windows) {
         &["kynex.exe", "kynex-studio.exe"]
@@ -511,7 +674,15 @@ fn replace_programs(file: &Path, dir: &Path) -> Result<(), String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755));
         }
-        if cfg!(windows) && target.exists() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("xattr").arg("-c").arg(&new).output();
+            let _ = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&new)
+                .output();
+        }
+        if (cfg!(windows) || cfg!(target_os = "macos")) && target.exists() {
             let old = dir.join(format!("{name}.old"));
             let _ = std::fs::remove_file(&old);
             std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
@@ -613,15 +784,22 @@ pub fn on_start() {
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf))
     {
-        for name in ["kynex.exe.old", "kynex-studio.exe.old"] {
+        for name in [
+            "kynex.exe.old",
+            "kynex-studio.exe.old",
+            "kynex.old",
+            "kynex-studio.old",
+            "kynex.exe.new",
+            "kynex-studio.exe.new",
+            "kynex.new",
+            "kynex-studio.new",
+        ] {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
     let kind = kind();
-    if !kind.installs() || !auto() {
-        return;
-    }
-    let pending_file = updates_dir().join("pending.json");
+    let up_dir = updates_dir();
+    let pending_file = up_dir.join("pending.json");
     let Some(pending) = std::fs::read_to_string(&pending_file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -632,15 +810,21 @@ pub fn on_start() {
     let (Some(version), Some(now)) = (version, current()) else {
         return;
     };
+    let file = PathBuf::from(pending["file"].as_str().unwrap_or(""));
     if version <= now || pending["kind"] != kind.name() {
+        if file.parent() == Some(up_dir.as_path()) {
+            let _ = std::fs::remove_file(&file);
+        }
         let _ = std::fs::remove_file(&pending_file);
+        return;
+    }
+    if !kind.installs() || !auto() {
         return;
     }
     // Tried once and still here: it did not take. Not again at every start.
     if pending["tried"] == version.to_string() {
         return;
     }
-    let file = PathBuf::from(pending["file"].as_str().unwrap_or(""));
     let checked = verify(
         &file,
         pending["size"].as_u64().unwrap_or(0),
@@ -654,7 +838,7 @@ pub fn on_start() {
     tried["tried"] = json!(version.to_string());
     let _ = std::fs::write(&pending_file, tried.to_string());
     println!("KYNEX {now} → {version}: 업데이트를 설치합니다…");
-    let why = install_and_exit(&file, kind, true);
+    let why = install_and_exit(&file, kind, true, false);
     eprintln!("kynex: 업데이트를 설치하지 못했습니다: {why}");
 }
 
@@ -707,8 +891,9 @@ impl Updater {
             server: server.clone(),
         };
         updater.tell();
-        // Nothing to look for where KYNEX cannot fetch or install one.
-        if enabled() && kind != Kind::Dev && !cfg!(target_os = "android") {
+        let can_fetch = !cfg!(target_os = "android")
+            || std::env::var_os("KYNEX_HTTP_HELPER").is_some_and(|v| !v.is_empty());
+        if enabled() && kind != Kind::Dev && can_fetch {
             let me = updater.clone();
             let _ = std::thread::Builder::new()
                 .name("kynex-update".into())
@@ -865,7 +1050,7 @@ impl Updater {
             _ => return self.set(State::Failed("설치할 새 버전이 없습니다".into())),
         };
         self.set(State::Installing);
-        let why = install_and_exit(&path, kind, true);
+        let why = install_and_exit(&path, kind, true, true);
         self.set(State::Failed(why));
     }
 
@@ -883,6 +1068,11 @@ impl Updater {
             State::Installing => ("installing", None),
             State::Failed(e) => ("error", Some(e.clone())),
         };
+        let asset = i
+            .latest
+            .as_ref()
+            .and_then(|r| r.asset.as_ref())
+            .filter(|a| a.url.starts_with("https://"));
         json!({
             "current": env!("KYNEX_VERSION"),
             "latest": i.latest.as_ref().map(|r| r.version.to_string()),
@@ -890,6 +1080,8 @@ impl Updater {
                 || format!("https://github.com/{REPO}/releases/latest"),
                 |r| r.page.clone(),
             ),
+            "asset_name": asset.map(|a| a.name.clone()),
+            "asset_url": asset.map(|a| a.url.clone()),
             "state": state,
             "error": error,
             "kind": i.kind.name(),
@@ -919,18 +1111,20 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if !kind.installs() {
+        let target = release
+            .asset
+            .as_ref()
+            .map(|a| a.url.as_str())
+            .unwrap_or(&release.page);
         return Err(match kind {
             Kind::Dev => "개발 빌드는 업데이트하지 않습니다".into(),
-            _ => format!(
-                "이 KYNEX는 스스로 설치하지 못합니다. 내려받으세요: {}",
-                release.page
-            ),
+            _ => format!("이 KYNEX는 스스로 설치하지 못합니다. 내려받으세요: {target}"),
         });
     }
     println!("내려받는 중…");
     let path = download(&release, kind)?;
     println!("설치합니다: {}", path.display());
-    Err(install_and_exit(&path, kind, false))
+    Err(install_and_exit(&path, kind, false, false))
 }
 
 #[cfg(test)]
@@ -955,9 +1149,12 @@ mod tests {
             "html_url": "https://github.com/MinaryHub/Kynex/releases/tag/v0.1.200",
             "assets": [
                 {"name": "KYNEX-0.1.200-setup.exe", "browser_download_url": "https://x/setup.exe", "size": 3, "digest": "sha256:AB"},
+                {"name": "KYNEX-0.1.200.msi", "browser_download_url": "https://x/k.msi", "size": 7},
                 {"name": "KYNEX-0.1.200-windows-x64.zip", "browser_download_url": "https://x/w.zip", "size": 4},
                 {"name": "KYNEX-0.1.200-linux-x64.tar.gz", "browser_download_url": "https://x/l.tgz", "size": 5, "digest": "sha256:cd"},
                 {"name": "KYNEX-0.1.200-macos-arm64.tar.gz", "browser_download_url": "https://x/m.tgz", "size": 6},
+                {"name": "KYNEX-0.1.200-android-arm64.apk", "browser_download_url": "https://x/a.apk", "size": 8},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://x/SHA256SUMS.txt", "size": 99},
             ]
         })
     }
@@ -968,6 +1165,7 @@ mod tests {
     fn the_file_for_how_kynex_was_installed() {
         let setup = parse_release(&release_json(), Kind::Setup).unwrap();
         assert_eq!(setup.version, Version(0, 1, 200));
+        assert_eq!(setup.sums_url.as_deref(), Some("https://x/SHA256SUMS.txt"));
         let a = setup.asset.unwrap();
         assert_eq!(a.name, "KYNEX-0.1.200-setup.exe");
         assert_eq!(a.sha256.as_deref(), Some("ab"));
@@ -978,8 +1176,76 @@ mod tests {
         }
         if cfg!(all(windows, target_arch = "x86_64")) {
             assert_eq!(name.as_deref(), Some("KYNEX-0.1.200-windows-x64.zip"));
+            let manual = parse_release(&release_json(), Kind::Manual).unwrap();
+            assert_eq!(
+                manual.asset.map(|a| a.name).as_deref(),
+                Some("KYNEX-0.1.200.msi")
+            );
         }
         assert!(parse_release(&json!({}), Kind::Portable).is_err());
+    }
+
+    #[test]
+    fn sha256sums_manifest_is_parsed() {
+        let sha_a = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sha_b = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        let sums = format!(
+            "{sha_a}  dist/KYNEX-0.4.10-linux-x64.tar.gz\n\
+             {sha_b} *KYNEX-0.4.10-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "KYNEX-0.4.10-linux-x64.tar.gz").as_deref(),
+            Some(sha_a)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "KYNEX-0.4.10-setup.exe").as_deref(),
+            Some(&sha_b.to_ascii_lowercase() as &str)
+        );
+        assert_eq!(parse_sha256sums(&sums, "KYNEX-0.4.10.msi"), None);
+    }
+
+    #[test]
+    fn relaunch_suppresses_browser_only_when_viewer_was_serving() {
+        assert!(!handle_relaunch_port(None));
+        // Startup update (`on_start`) had `PORT == 0`: keep `--open` active.
+        assert!(!handle_relaunch_port(Some(0)));
+        // Live update (`install_now`) had a bound port: suppress duplicate tab.
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(handle_relaunch_port(Some(free)));
+    }
+
+    #[test]
+    fn loopback_http_helper_protocol_works() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            assert!(line.contains("https://api.github.com/"));
+            s.write_all(b"OK\n{\"tag_name\":\"v0.4.10\"}").unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("kynex-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("latest.json");
+        fetch_via_helper(
+            &addr,
+            "https://api.github.com/repos/MinaryHub/Kynex/releases/latest",
+            &out,
+            5,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "{\"tag_name\":\"v0.4.10\"}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file is taken only if its size and SHA-256 are the release's.

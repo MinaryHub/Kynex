@@ -240,4 +240,6 @@ export default {
   '수동 조작 · 관절 / TCP 조그': 'Manual control · Joints / TCP jog',
   '실제 로봇 연결 (RTDE)': 'Real robot link (RTDE)',
   '⚠ 한계 초과': '⚠ Limit',
+  '자동 티칭': 'Auto-teach',
+  '공급·가공기·배출 설비를 골라 Pick & Place / 머신 텐딩 프로그램을 원클릭 자동 생성합니다': 'Pick source, machine, and outfeed to auto-generate a Pick & Place or machine-tending program in one click',
 };

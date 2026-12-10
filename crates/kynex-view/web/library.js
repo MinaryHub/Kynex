@@ -127,6 +127,20 @@ export class LibraryPanel {
     // open.
     this.arrayVals = {};
     this.arrayOpen = false;
+    this.autoLink = true;
+    try {
+      this.autoLink = localStorage.getItem('kynex.autoLink') !== '0';
+    } catch {}
+    const autoLinkBox = document.getElementById('lib-autolink');
+    if (autoLinkBox) {
+      autoLinkBox.checked = this.autoLink;
+      autoLinkBox.addEventListener('change', () => {
+        this.autoLink = autoLinkBox.checked;
+        try {
+          localStorage.setItem('kynex.autoLink', this.autoLink ? '1' : '0');
+        } catch {}
+      });
+    }
     // The handle's grid and angle steps, as last chosen in this browser:
     // turning, by 15° unless chosen otherwise.
     this.snap = { grid: 0, angle: 15 };
@@ -160,7 +174,10 @@ export class LibraryPanel {
         if (this.handleItem != null && !this.alt && this.groupItems().length <= 1) {
           const z = this.snapAngle(new THREE.Euler().setFromQuaternion(this.proxy.quaternion, 'ZYX').z);
           const snap = this.mode !== 'rotate';
-          this.send({ op: 'move', item: this.handleItem, at: this.originAt(), yaw: z, snap, settle: true }, (a) => this.saySnapped(a));
+          this.send(
+            { op: 'move', item: this.handleItem, at: this.originAt(), yaw: z, snap, settle: true, auto_link: snap && this.autoLink },
+            (a) => this.saySnapped(a),
+          );
         } else if (this.handleItem != null && !this.alt) {
           const moves = this.groupItems().map((i) => ({ item: i.id, at: [...i.at], yaw: i.yaw }));
           this.move(null, null, null, { op: 'move_many', moves, settle: true });
@@ -250,7 +267,7 @@ export class LibraryPanel {
       if (!key) return;
       e.preventDefault();
       this.alt = e.altKey;
-      this.placeAt(key, e.clientX, e.clientY);
+      this.placeAt(key, e.clientX, e.clientY, e.shiftKey);
     });
     this.box.addEventListener('change', (e) => this.edited(e));
     this.box.addEventListener('toggle', (e) => {
@@ -527,10 +544,12 @@ export class LibraryPanel {
   }
 
   // A click on the scene, while a template is picked: placed there.
-  clicked(x, y) {
+  clicked(x, y, shiftKey = false) {
     if (!this.armed) return false;
-    this.placeAt(this.armed, x, y);
-    this.arm(null);
+    const key = this.armed;
+    this.placeAt(key, x, y, shiftKey);
+    // Shift held: keep template armed so the user can stamp a series in a row!
+    if (!shiftKey) this.arm(null);
     return true;
   }
 
@@ -543,22 +562,47 @@ export class LibraryPanel {
     if (key) this.ctx.toast(t('장면을 눌러 놓을 자리를 고르세요'));
   }
 
-  placeAt(key, x, y) {
+  placeAt(key, x, y, shiftKey = false) {
     // Nor placed, dropped from the list.
     if (this.ctx.refuseWhileRunning()) return;
     const hit = this.ctx.pick(x, y);
     if (!hit) return;
-    // Placed unturned, whatever it is: turned afterwards in the inspector.
+    this.placeAtWorld(key, hit, shiftKey);
+  }
+
+  placeAtWorld(key, hit, shiftKey = false) {
+    if (this.ctx.refuseWhileRunning() || !hit) return;
     const tpl = this.library.templates.find((x) => x.key === key);
-    // In English, the new equipment is named in English too.
     const named = getLang() === 'en' && tpl?.name ? { name: tr(tpl.name) } : {};
-    this.send({ op: 'place', template: key, ...named, at: this.onGrid(hit), yaw: 0, snap: !this.alt, settle: !this.alt }, (a) =>
-      this.ctx.toast(t('{name}을(를) 놓았습니다', { name: tr(tpl?.name ?? key) }) + (a.snapped ? t(' · {name}에 맞붙였습니다', { name: tr(a.snapped) }) : '')),
+    const wantLink = (this.autoLink || shiftKey) && !this.alt;
+    const linkFrom = wantLink ? (this.ctx.upstreamForAutoLink?.() ?? undefined) : undefined;
+    this.send(
+      {
+        op: 'place',
+        template: key,
+        ...named,
+        at: this.onGrid(hit),
+        yaw: 0,
+        snap: !this.alt,
+        settle: !this.alt,
+        auto_link: wantLink,
+        ...(linkFrom ? { link_from: String(linkFrom) } : {}),
+      },
+      (a) => {
+        const snapMsg = a.snapped ? t(' · {name}에 맞붙였습니다', { name: tr(a.snapped) }) : '';
+        const linked = wantLink && (a.snapped_flow || linkFrom);
+        const linkMsg = linked ? t(' · 물류 흐름 자동 연결') : '';
+        this.ctx.toast(t('{name}을(를) 놓았습니다', { name: tr(tpl?.name ?? key) }) + snapMsg + linkMsg);
+        if (a.root && linked) this.selectWhenHere([a.root]);
+      },
     );
   }
 
   saySnapped(answer) {
-    if (answer.snapped) this.ctx.toast(t('{name}에 맞붙였습니다', { name: tr(answer.snapped) }));
+    if (answer.snapped) {
+      const linkMsg = answer.snapped_flow && this.autoLink ? t(' · 물류 흐름 자동 연결') : '';
+      this.ctx.toast(t('{name}에 맞붙였습니다', { name: tr(answer.snapped) }) + linkMsg);
+    }
   }
 
   itemById(id) {
@@ -737,6 +781,7 @@ export class LibraryPanel {
           <label>${t('개수')}<input type="number" class="num" data-array="n" value="${this.arrayVals.n ?? 3}" min="2" max="50"></label>
           <label>X<input type="number" class="num" data-array="dx" value="${this.arrayVals.dx ?? 2000}" step="100"></label>
           <label>Y<input type="number" class="num" data-array="dy" value="${this.arrayVals.dy ?? 0}" step="100"></label><span class="muted">mm</span>
+          <label class="check" title="${t('원본부터 복제본까지 차례로 물류 흐름을 자동 연결합니다')}"><input type="checkbox" data-array="chain"${this.arrayVals.chain !== false ? ' checked' : ''}> ${t('순차 연결')}</label>
           <button class="text-btn quiet" data-item-act="array-line">${t('만들기')}</button></div>
         <div class="array-row"><span>${t('원형')}</span>
           <label>${t('개수')}<input type="number" class="num" data-array="m" value="${this.arrayVals.m ?? 4}" min="2" max="50"></label>
@@ -747,7 +792,7 @@ export class LibraryPanel {
           <select data-array="axis"><option value="x">${t('X 방향으로 (YZ면)')}</option><option value="y">${t('Y 방향으로 (XZ면)')}</option></select>
           <button class="text-btn quiet" data-item-act="mirror" title="${t('선택한 장비 상자의 끝에 붙여, 위치와 방향을 거울처럼 뒤집은 복사본을 놓습니다. 장비 형상 자체는 뒤집지 않습니다')}">${t('만들기')}</button></div>
       </details>
-      <div class="muted insp-hint">${TOUCH ? t('다른 장비를 길게 눌러 \'선택에 추가\': 여러 개') : t('Ctrl+클릭: 여러 개 · Alt+클릭: 안의 부품')}</div>`;
+      <div class="muted insp-hint">${TOUCH ? t('다른 장비를 길게 눌러 \'선택에 추가\': 여러 개') : t('Ctrl+클릭 / Shift+드래그: 여러 개 · Alt+클릭: 안의 부품')}</div>`;
     // Drawn anew only when it changed, and not while a field of the same
     // item is being typed in; the sections opened stay open.
     if (html === this.drawnHtml || (editing(this.box) && this.drawnItem === item.id)) return;
@@ -765,15 +810,16 @@ export class LibraryPanel {
 
   // Copies of the selected equipment, each where `place(item, k)` puts it
   // ({at, yaw}), for k = 1 … n-1: one edit.
-  placeCopies(n, place, said) {
+  placeCopies(n, place, said, chainFlow = false) {
     const items = this.groupItems();
     if (!items.length) return;
     if (!(Number.isInteger(n) && n >= 2 && n <= 50)) return this.ctx.toast(t('개수는 2–50입니다'));
     const copies = [];
     for (let k = 1; k < n; k++) for (const i of items) copies.push({ item: i.id, ...place(i, k) });
     if (copies.length > 200) return this.ctx.toast(t('한 번에 200개까지 복사합니다'));
-    this.send({ op: 'duplicate', copies }, (a) => {
-      this.ctx.toast(t('{what}: 장비 {n}개를 놓았습니다', { what: said, n: a.made.length }));
+    this.send({ op: 'duplicate', copies, ...(chainFlow ? { chain_flow: true } : {}) }, (a) => {
+      const linkMsg = chainFlow ? t(' · 물류 흐름 순차 연결') : '';
+      this.ctx.toast(t('{what}: 장비 {n}개를 놓았습니다', { what: said, n: a.made.length }) + linkMsg);
       this.selectWhenHere(a.made.map((m) => m.root));
     });
   }
@@ -781,7 +827,13 @@ export class LibraryPanel {
   arrayLine() {
     const [dx, dy] = [this.arrayValue('dx') / 1000, this.arrayValue('dy') / 1000];
     if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return this.ctx.toast(t('간격을 넣으세요'));
-    this.placeCopies(this.arrayValue('n'), (i, k) => ({ at: [i.at[0] + k * dx, i.at[1] + k * dy, i.at[2]], yaw: i.yaw }), t('직선 배열'));
+    const chain = !!this.box.querySelector('[data-array="chain"]')?.checked;
+    this.placeCopies(
+      this.arrayValue('n'),
+      (i, k) => ({ at: [i.at[0] + k * dx, i.at[1] + k * dy, i.at[2]], yaw: i.yaw }),
+      t('직선 배열'),
+      chain,
+    );
   }
 
   // Round a centre, the whole turn shared out: each copy turned with it.
@@ -828,7 +880,7 @@ export class LibraryPanel {
     const item = this.selectedItem();
     if (!item) return;
     if (e.target.dataset.array !== undefined) {
-      this.arrayVals[e.target.dataset.array] = e.target.value;
+      this.arrayVals[e.target.dataset.array] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
       return;
     }
     if (e.target.dataset.rename !== undefined) {

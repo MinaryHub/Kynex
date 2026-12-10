@@ -32,6 +32,11 @@
     <span class="status-text" id="status-text">KYNEX에 연결하는 중…</span>
   </div>
   <div class="bar-right">
+    <button class="cmd-btn" id="cmd-palette-btn" title="빠른 명령·장비 찾기 (Ctrl+K)">
+      <svg viewBox="0 0 20 20"><circle cx="9" cy="9" r="5"/><path d="M13 13l3.5 3.5"/></svg>
+      <span>빠른 명령</span>
+      <kbd>Ctrl+K</kbd>
+    </button>
     <span class="pulse" id="pulse" title="마지막 갱신"></span>
     <span class="updated" id="updated">—</span>
     <button class="icon-btn panel-toggle-btn" id="toggle-robots" aria-label="로봇·AI 패널" aria-pressed="false" title="로봇·AI 패널 열기/닫기">
@@ -58,9 +63,11 @@
     <div class="tab-page" data-page="library" hidden>
       <p class="muted pad lib-hint">장면으로 끌어 놓거나, 눌러서 고른 뒤 장면을 누르세요.</p>
       <div class="lib-import pad">
-        <button class="text-btn" id="import-model" title="CAD·메시 파일은 내 장비로, 로봇은 URDF 폴더를 묶은 ZIP(또는 URDF)으로 내 로봇에 가져와 원점에 놓습니다. 파일을 3D 화면에 끌어다 놓아도 됩니다">모델 가져오기</button>
+        <button class="text-btn" id="open-wizard" title="직렬 가공 라인, 로봇 머신 텐딩 셀, AMR 루프, 병렬 라인을 원클릭으로 배치·연결합니다">라인 마법사</button>
+        <button class="text-btn quiet" id="import-model" title="CAD·메시 파일은 내 장비로, 로봇은 URDF 폴더를 묶은 ZIP(또는 URDF)으로 내 로봇에 가져와 원점에 놓습니다. 파일을 3D 화면에 끌어다 놓아도 됩니다">모델 가져오기</button>
         <label class="muted" title="단위가 적혀 있지 않은 파일(STL, OBJ, PLY)의 단위">단위<select id="import-unit"><option value="">자동</option><option value="0.001">mm</option><option value="1">m</option><option value="0.0254">inch</option></select></label>
         <label class="muted check" title="파일 안의 위치에 그대로 놓습니다. Visual Components 등에서 레이아웃 전체를 FBX·STEP으로 내보낸 파일을 배치 그대로 가져올 때"><input type="checkbox" id="import-keep"> 원래 위치</label>
+        <label class="muted check" title="컨베이어 맞붙임이나 선택된 앞 공정 다음에 설비를 놓을 때 물류 흐름을 자동으로 연결합니다"><input type="checkbox" id="lib-autolink" checked> 자동 연결</label>
         <input type="file" id="import-file" accept=".step,.stp,.stl,.obj,.glb,.gltf,.3mf,.ply,.fbx,.zip,.urdf" hidden>
       </div>
       <div class="search lib-search">
@@ -72,6 +79,7 @@
 
   <section class="viewport" id="viewport">
     <canvas id="canvas"></canvas>
+    <div class="marquee-box" id="marquee-box" hidden></div>
 
     <div class="run-badge" id="run-badge" role="group" aria-label="실행 상태">
       <button class="run-state" data-run="toggle" title="실행/일시정지 (스페이스)"><i class="run-dot"></i><b class="run-word">정지</b></button>
@@ -146,6 +154,7 @@
         <label>가운데 Y<input type="number" class="num" id="floor-y" step="0.5"><span>m</span></label>
         <label>회전<input type="number" class="num" id="floor-yaw" step="90"><span>°</span></label>
         <label>진하기<input type="number" class="num" id="floor-opacity" min="5" max="100" step="5"><span>%</span></label>
+        <button class="text-btn quiet" id="floor-calibrate" title="도면 위의 두 점(예: 기둥 간격)을 누르고 실제 거리를 입력해 도면 크기를 정확히 맞춥니다">2점 거리 맞춤</button>
       </div>
     </div>
 
@@ -238,6 +247,11 @@
       </dl>
       <div class="insp-item" id="insp-item" hidden></div>
       <div class="insp-cell" id="insp-cell">
+        <div class="cell-role-bar">
+          <span class="cell-multi-tag" id="cell-multi-tag" hidden></span>
+          <button class="text-btn quiet mini-btn" id="cell-copy-role" title="현재 설비의 역할과 공정 설정을 복사합니다 (Ctrl+Alt+C)">설정 복사</button>
+          <button class="text-btn quiet mini-btn" id="cell-paste-role" disabled title="복사한 역할과 공정 설정을 선택한 설비들에 붙여넣습니다 (Ctrl+Alt+V)">붙여넣기</button>
+        </div>
         <label class="insp-field wide">셀 역할 <select id="cell-kind"></select></label>
         <div class="insp-props" id="cell-props"></div>
         <div class="insp-state" id="cell-state"></div>

@@ -165,7 +165,9 @@ jobs:
           V: ${{ needs.build.outputs.version }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
+          (cd dist && sha256sum KYNEX-* > SHA256SUMS.txt)
           ls -l dist
+          cat dist/SHA256SUMS.txt
           gh release create "v$V" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$SHA" \

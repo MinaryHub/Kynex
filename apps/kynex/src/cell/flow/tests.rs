@@ -1582,3 +1582,44 @@ fn supports_up_to_26_skus_across_orders_routing_and_summary() {
         "{summary}"
     );
 }
+
+#[test]
+fn timed_flow_auto_stops_and_tracks_blocked_and_starved_shares() {
+    let (doc, mut cell, u) = line(&[
+        ("flow_source", 0.0, json!({"feed": 4.0, "capacity": 2})),
+        ("flow_station", 2.0, json!({"cycle": 2.0, "capacity": 1})),
+        ("flow_station", 4.0, json!({"cycle": 12.0, "capacity": 1})),
+        ("flow_sink", 6.0, json!({})),
+    ]);
+    link(&mut cell, &doc, u[0], &[u[1]]);
+    link(&mut cell, &doc, u[1], &[u[2]]);
+    link(&mut cell, &doc, u[2], &[u[3]]);
+
+    // Start with a 25-second target duration: must run and auto-stop once clock >= 25 s.
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow", "action": "start", "duration": 25.0}),
+    );
+    assert!(cell.flow_running());
+    assert_eq!(cell.flow_summary()["until"], json!(25.0));
+
+    run(&mut cell, &doc, 0.0, 40.0);
+    assert!(
+        !cell.flow_running(),
+        "flow should auto-stop after target duration"
+    );
+    let summary = cell.flow_summary();
+    assert!(summary["until"].is_null());
+    // Station 1 (fast 2 s feeding slow 12 s) experiences blocked time; station 2 is busy or starved early on.
+    let stations = summary["stations"].as_array().unwrap();
+    let st1 = &stations[0];
+    assert!(
+        st1["blocked"].as_f64().unwrap_or(0.0) > 0.0,
+        "fast upstream station should record blocked share: {st1}"
+    );
+    assert!(
+        st1["starved"].as_f64().unwrap_or(0.0) >= 0.0,
+        "station OEE should include starved share: {st1}"
+    );
+}

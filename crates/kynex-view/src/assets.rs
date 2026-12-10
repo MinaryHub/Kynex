@@ -68,6 +68,7 @@ pub fn get(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/menu.js" => (JS, include_bytes!("../web/menu.js")),
         "/chat.js" => (JS, include_bytes!("../web/chat.js")),
         "/system.js" => (JS, include_bytes!("../web/system.js")),
+        "/table.js" => (JS, include_bytes!("../web/table.js")),
         "/ui.js" => (JS, include_bytes!("../web/ui.js")),
         "/i18n.js" => (JS, include_bytes!("../web/i18n.js")),
         "/i18n/en-page.js" => (JS, include_bytes!("../web/i18n/en-page.js")),

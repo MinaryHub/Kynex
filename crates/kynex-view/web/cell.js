@@ -206,6 +206,14 @@ const SIGNED = new Set(['travel', 'angle']);
 FIELDS.outfeed = FIELDS.infeed;
 
 
+// Station fields grouped into three logical sections in the inspector
+// (FIELDS.station stays flat so parameter sweeps still list every numeric prop).
+const STATION_GROUPS = [
+  ['basic', t('기본 공정'), ['cycle', 'dist', 'spread', 'setup', 'holds', 'capacity', 'speed']],
+  ['reliability', t('신뢰성·품질'), ['mtbf', 'mttr', 'pm_every', 'pm_time', 'scrap']],
+  ['routing', t('흐름·작업자'), ['rule', 'join', 'takes', 'makes', 'crew']],
+];
+
 // What carries along a link, by its number, and its arrow's colour.
 const CARRIER_NAMES = ['', 'AMR', t('작업자'), t('로봇')];
 const CARRIER_COLOURS = [0x5aa9ff, 0x3fcf8e, 0xf2b53c, 0xb57bff];
@@ -215,6 +223,7 @@ export class CellPanel {
   constructor(ctx) {
     this.ctx = ctx;
     this.cell = { components: [], parts: [] };
+    this.stationGroupOpen = { basic: true, reliability: false, routing: false };
     this.markers = new THREE.Group();
     ctx.scene.add(this.markers);
     // Each flow piece's name over it: drawn again only when a name or a
@@ -235,6 +244,14 @@ export class CellPanel {
     this.kind = document.getElementById('cell-kind');
     this.roles();
     this.kind.addEventListener('change', () => this.setRole());
+    this.box.addEventListener(
+      'toggle',
+      (e) => {
+        const g = e.target?.dataset?.stGroup;
+        if (g) this.stationGroupOpen[g] = e.target.open;
+      },
+      true,
+    );
     this.box.addEventListener('change', (e) => {
       if (e.target.dataset.prop) this.setRole();
       // A source's mix, or a station's time for each product.
@@ -427,7 +444,8 @@ export class CellPanel {
     if (propsKey !== this.drawn.props && !(editing(props) && this.drawn.propsFor === uid)) {
       this.drawn.propsFor = uid;
       this.drawn.props = propsKey;
-      document.getElementById('cell-props').innerHTML = this.fieldsHtml(c, fields);
+      props.classList.toggle('is-grouped', c?.kind === 'station');
+      props.innerHTML = this.fieldsHtml(c, fields);
     }
     const m = c?.machine;
     const state = document.getElementById('cell-state');
@@ -512,7 +530,7 @@ export class CellPanel {
         c.kind === 'sink'
           ? t('배출 {n}개', { n: f.made })
           : c.kind === 'station'
-            ? `${f.unreachable ? `⚠ ${t('로봇이 닿지 않아 이 장비로는 보내지 않습니다 ({why})', { why: escapeHtml(tr(f.unreachable)) })} · ` : ''}${f.down ? t('고장 · 수리 중') : f.maint ? t('보전 중') : f.working ? t('작업 중 {s} s', { s: Math.ceil(f.left ?? 0) }) : f.out ? t('막힘 (보낼 곳 없음)') : t('대기')} · ${t('장비 안 {n}개', { n: `${f.inside ?? 0}${f.holds ? `/${f.holds}` : ''}` })} · ${t('대기 {n}', { n: f.queue })} · ${t('완료 {n}', { n: f.made })}${f.oee && f.oee.good + f.oee.bad ? ` · OEE ${Math.round(f.oee.oee * 100)}%` : ''}`
+            ? `${f.unreachable ? `⚠ ${t('로봇이 닿지 않아 이 장비로는 보내지 않습니다 ({why})', { why: escapeHtml(tr(f.unreachable)) })} · ` : ''}${f.down ? t('고장 · 수리 중') : f.maint ? t('보전 중') : f.setup ? t('품종 교체 중 {s} s', { s: Math.ceil(f.left ?? 0) }) : f.working ? t('작업 중 {s} s', { s: Math.ceil(f.left ?? 0) }) : f.out ? t('막힘 (보낼 곳 없음)') : t('대기')} · ${t('장비 안 {n}개', { n: `${f.inside ?? 0}${f.holds ? `/${f.holds}` : ''}` })} · ${t('대기 {n}', { n: f.queue })} · ${t('완료 {n}', { n: f.made })}${f.oee && f.oee.good + f.oee.bad ? ` · OEE ${Math.round(f.oee.oee * 100)}%` : ''}`
             : c.kind === 'conveyor'
               ? t('끝에서 기다림 {n}', { n: f.out })
               : `${c.kind === 'source' ? `${t('공급 {n}개', { n: f.made })} · ` : ''}${t('보관 {n}', { n: f.out + f.queue + (f.waiting ?? 0) })}${f.waiting ? ` ${t('(운반 대기 {n})', { n: f.waiting })}` : ''}`;
@@ -714,18 +732,42 @@ export class CellPanel {
   }
 
   fieldsHtml(c, fields) {
-    return fields
-      .map(([key, label, unit, scale, choices]) => {
-        const v = c.props[key] * scale;
-        if (choices) {
-          const options = choices.map(([value, text]) => `<option value="${value}"${value === v ? ' selected' : ''}>${text}</option>`).join('');
-          return `<label class="insp-field">${label}<select data-prop="${key}" data-scale="${scale}">${options}</select></label>`;
+    const renderOne = ([key, label, unit, scale, choices]) => {
+      const v = c.props[key] * scale;
+      if (choices) {
+        const options = choices.map(([value, text]) => `<option value="${value}"${value === v ? ' selected' : ''}>${text}</option>`).join('');
+        return `<label class="insp-field">${label}<select data-prop="${key}" data-scale="${scale}">${options}</select></label>`;
+      }
+      const shown = Number.isInteger(v) ? v : Number(v.toFixed(3));
+      const min = SIGNED.has(key) ? '' : ' min="0"';
+      return `<label class="insp-field">${label}<input type="number" class="num" data-prop="${key}" data-scale="${scale}" value="${shown}"${min} step="${unit === 'mm' ? 10 : unit === 's' ? 0.5 : 1}">${unit ? `<span>${unit}</span>` : ''}</label>`;
+    };
+    if (c?.kind === 'station') {
+      const byKey = new Map(fields.map((f) => [f[0], f]));
+      const badgeOf = (id) => {
+        if (id === 'reliability') {
+          const tags = [];
+          if (c.props.mtbf > 0) tags.push(`MTBF ${c.props.mtbf}s`);
+          if (c.props.pm_every > 0) tags.push('PM');
+          if (c.props.scrap > 0) tags.push(`${t('불량')} ${Math.round(c.props.scrap * 100)}%`);
+          return tags.length ? `<span class="sec-tag">${tags.join(' · ')}</span>` : '';
         }
-        const shown = Number.isInteger(v) ? v : Number(v.toFixed(3));
-        const min = SIGNED.has(key) ? '' : ' min="0"';
-        return `<label class="insp-field">${label}<input type="number" class="num" data-prop="${key}" data-scale="${scale}" value="${shown}"${min} step="${unit === 'mm' ? 10 : unit === 's' ? 0.5 : 1}">${unit ? `<span>${unit}</span>` : ''}</label>`;
-      })
-      .join('');
+        if (id === 'routing') {
+          const tags = [];
+          if (c.props.crew > 0) tags.push(t('작업자'));
+          if (c.props.join === 1) tags.push(t('조립'));
+          if (c.props.takes > 1 || c.props.makes > 1) tags.push(`${c.props.takes}→${c.props.makes}`);
+          return tags.length ? `<span class="sec-tag">${tags.join(' · ')}</span>` : '';
+        }
+        return '';
+      };
+      return STATION_GROUPS.map(([id, title, keys]) => {
+        const rows = keys.map((k) => byKey.get(k)).filter(Boolean).map(renderOne).join('');
+        const open = this.stationGroupOpen[id] ? ' open' : '';
+        return `<details class="insp-io insp-section" data-st-group="${id}"${open}><summary>${title}${badgeOf(id)}</summary><div class="insp-props">${rows}</div></details>`;
+      }).join('');
+    }
+    return fields.map(renderOne).join('');
   }
 
   // How parts go along the link `from` → `to`: { by, robot, via, reach }.
@@ -922,12 +964,22 @@ export class CellPanel {
     return ['source', 'station', 'buffer', 'conveyor'].includes(this.componentOf(object)?.kind) || this.isHub(object);
   }
 
+  // Whether `object` is a processing machine (CNC, molder, 3D printer, laser
+  // cutter, press, etc.) that should default to `station` rather than `source`
+  // when first dragged into a process flow.
+  isProcessingMachine(object) {
+    const c = this.componentOf(object);
+    if (c && ['cnc', 'molder'].includes(c.kind)) return true;
+    const tpl = this.ctx.itemOf?.(object)?.template ?? '';
+    if (!tpl || tpl.startsWith('flow_') || ['infeed', 'outfeed', 'pallet', 'pallet_table', 'conveyor', 'bottle_conveyor'].includes(tpl)) return false;
+    return true;
+  }
+
   // A click while linking, on object `uids` (it and those above it; `root`
   // the placed equipment's, if it is some): the flow's equipment among them
   // linked from the last. Equipment not yet of the flow is made so: a
-  // machine of a robot cell a station keeping its time, one with no role
-  // the source if it is the first, else a station. Returns the one clicked,
-  // to select.
+  // machine of a robot cell a station keeping its time, processing machines
+  // a station, and neutral/feed equipment the source if none exists yet.
   linkTo(uids, root = null) {
     // A robot or an AMR: the piece before sends it its parts — a sink
     // doing so becomes a buffer —; and it is where the next link starts.
@@ -954,7 +1006,7 @@ export class CellPanel {
     const object = piece.object;
     const machine = piece.c && ['cnc', 'molder'].includes(piece.c.kind) ? piece.c : null;
     if (machine && !confirm(t('{name}의 로봇 셀 역할(가공기)을 공정 스테이션으로 바꿉니다. 로봇 프로그램에서 쓰던 문·척 동작은 쓰지 않게 됩니다.', { name: tr(machine.name) }))) return null;
-    const kind = !machine && !this.link.from ? 'source' : 'station';
+    const kind = !machine && !this.link.from && !this.isProcessingMachine(object) ? 'source' : 'station';
     const props = machine ? { cycle: machine.props.cycle } : {};
     this.send({ op: 'role', object, kind, props }, () => {
       const made = this.componentOf(object);
@@ -1161,7 +1213,7 @@ export class CellPanel {
     if (object === from || uids.includes(from)) return { ok: false, text: t('같은 설비입니다'), object };
     if (piece.structure) return { ok: false, text: piece.why ? `${name}: ${piece.why}` : `${name}: ${t('건물·구조물은 공정에 넣을 수 없습니다')}`, object };
     if (c?.flow) {
-      if (c.kind === 'source') return { ok: false, text: `${name}: ${t('소재 공급으로는 보낼 수 없습니다')}`, object };
+      if (c.kind === 'source') return { ok: true, convertSource: true, text: `${name}: ${t('소재 공급 · 놓으면 공정 스테이션으로 바꿔 연결')}`, object };
       if (this.isHub(from)) {
         return { ok: true, text: `${this.hubName(from)} → ${name} (${this.isAmr(from) ? t('AMR이 내려놓음') : t('로봇이 넣음')})`, object };
       }
@@ -1231,7 +1283,7 @@ export class CellPanel {
         sub: from.map((s) => ({ label: tr(s.name), hint: hint(s), run: () => this.joinAs(object, 'station', () => this.linkDirect(s.object, object)) })),
       });
       const targets = this.receivers(object);
-      const kind = this.cell.components.some((x) => x.kind === 'source') ? 'station' : 'source';
+      const kind = this.cell.components.some((x) => x.kind === 'source') || this.isProcessingMachine(object) ? 'station' : 'source';
       entries.push({
         label: t('다음 공정으로 연결'),
         hint: t('{kind}이 됩니다', { kind: FLOW_NAME[kind] }),
@@ -1540,10 +1592,10 @@ export class CellPanel {
   }
 
   // A drag from equipment `object` not yet in the flow, let go on `to`
-  // (uids, and `root`): it joins the flow — the first supply, else a
-  // station — and is linked on. Returns the equipment let go on.
+  // (uids, and `root`): it joins the flow — processing machines become a
+  // station, otherwise the first supply or a station — and is linked on.
   dragFromFresh(object, to, root = null, kind = null) {
-    kind ??= this.cell.components.some((t) => t.kind === 'source') ? 'station' : 'source';
+    kind ??= this.cell.components.some((t) => t.kind === 'source') || this.isProcessingMachine(object) ? 'station' : 'source';
     this.joinAs(object, kind, () => {
       // Link mode kept on round it, as a drag from a piece already of the
       // flow keeps it (see `dragLink`).
@@ -1612,8 +1664,17 @@ export class CellPanel {
     const tail = more ? ` · ${more}` : '';
     if (from && from !== object) {
       if (kind === 'source') {
-        this.ctx.toast(t('소재 공급으로는 보낼 수 없습니다'));
-        return null;
+        if (!confirm(t('"{name}"은(는) 현재 소재 공급(Source)입니다.\n공정 스테이션(Station)으로 바꾸고 연결할까요?', { name }))) {
+          return null;
+        }
+        const fromId = from;
+        this.joinAs(object, 'station', () => {
+          if (this.isHub(fromId)) this.hubLink(fromId, { to: object });
+          else this.linkDirect(fromId, object);
+        });
+        if (this.link?.once) this.link = null;
+        else if (this.link) this.link.from = null;
+        return object;
       }
       const have = this.componentOf(from)?.flow?.next ?? [];
       const said = `${this.nameOf(from)} → ${name}${tail}`;
@@ -1682,10 +1743,116 @@ export class CellPanel {
     this.send({ op: 'role', object, kind, props: same ? props : {} });
   }
 
+  // Pre-run model validation: returns { errors, warnings } where each entry is
+  // { level: 'error'|'warn', object: uid|null, title, detail }.
+  validateModel() {
+    const comps = this.cell.components ?? [];
+    const flow = comps.filter((c) => c.flow);
+    const errors = [];
+    const warnings = [];
+    if (!flow.length) return { errors, warnings };
+
+    const sources = flow.filter((c) => c.kind === 'source' || (c.kind === 'conveyor' && (c.props?.feed ?? 0) > 0));
+    const sinks = flow.filter((c) => c.kind === 'sink' || (c.kind === 'conveyor' && (c.props?.drain ?? 0) > 0.5));
+    if (!sources.length) {
+      errors.push({ level: 'error', object: null, title: t('소재 공급(Source)이 없습니다'), detail: t('공정 흐름을 시작하려면 최소 1개의 소재 공급(또는 자동 공급 컨베이어)이 필요합니다') });
+    }
+    if (!sinks.length) {
+      warnings.push({ level: 'warn', object: null, title: t('배출(Sink)이 없습니다'), detail: t('완성품이 빠져나갈 배출이 없으면 라인에 재공품이 계속 쌓입니다') });
+    }
+
+    const amrs = comps.filter((c) => c.kind === 'amr');
+    const stops = comps.filter((c) => c.kind === 'amr_stop' && c.stop_at);
+    const ops = comps.filter((c) => c.kind === 'operator');
+    const nearM = this.cell.flow?.settings?.amr_near > 0 ? this.cell.flow.settings.amr_near : 4.0;
+    const hasStopNear = (at) => {
+      if (!at) return true;
+      return stops.some((s) => Math.hypot(s.stop_at[0] - at[0], s.stop_at[1] - at[1]) <= nearM);
+    };
+
+    for (const c of flow) {
+      const name = this.nameOf(c.object);
+      const ins = this.insOf(c.object);
+      const outs = this.outsOf(c.object);
+      if (c.kind === 'source') {
+        if (!outs.length) {
+          errors.push({ level: 'error', object: c.object, title: t('{name}: 다음 공정 연결 없음', { name }), detail: t('소재 공급에서 다음 설비로 연결해야 부품이 흐릅니다') });
+        }
+        if ((c.props?.feed ?? 0) <= 0 && !c.flow?.orders) {
+          warnings.push({ level: 'warn', object: c.object, title: t('{name}: 공급 간격이 0초입니다', { name }), detail: t('공급 간격을 설정하거나 주문표 CSV를 불러오세요') });
+        }
+      } else if (c.kind === 'sink') {
+        if (!ins.length) {
+          warnings.push({ level: 'warn', object: c.object, title: t('{name}: 들어오는 연결 없음', { name }), detail: t('앞 공정에서 이 배출로 연결되지 않았습니다') });
+        }
+      } else if (c.kind === 'station' || c.kind === 'buffer') {
+        if (!ins.length) {
+          warnings.push({ level: 'warn', object: c.object, title: t('{name}: 앞 공정 연결 없음', { name }), detail: t('부품이 들어올 경로가 없어 대기(결핍) 상태가 됩니다') });
+        }
+        if (!outs.length) {
+          warnings.push({ level: 'warn', object: c.object, title: t('{name}: 다음 공정 연결 없음', { name }), detail: t('처리 후 내보낼 곳이 없어 막힘(Blocked) 상태가 됩니다') });
+        }
+        if (c.kind === 'station' && (c.props?.cycle ?? 0) <= 0) {
+          warnings.push({ level: 'warn', object: c.object, title: t('{name}: 처리 시간이 0초입니다', { name }), detail: t('실제 사이클 타임을 입력하세요') });
+        }
+        if (c.kind === 'station' && c.props?.crew === 1 && !ops.length) {
+          errors.push({ level: 'error', object: c.object, title: t('{name}: 작업자 필요하지만 작업자 없음', { name }), detail: t('라이브러리에서 작업자를 배치하거나 작업자 필요 설정을 끄세요') });
+        }
+      }
+      if (c.flow?.unreachable) {
+        errors.push({ level: 'error', object: c.object, title: t('{name}: 로봇 도달 불가', { name }), detail: tr(c.flow.unreachable) });
+      }
+      for (const k of c.flow?.carriers ?? []) {
+        if (k.reach) {
+          errors.push({ level: 'error', object: c.object, title: t('{from} → {to}: 로봇 도달 불가', { from: name, to: this.nameOf(k.to) }), detail: tr(k.reach) });
+        }
+        if (k.by === 1) {
+          if (!amrs.length) {
+            errors.push({ level: 'error', object: c.object, title: t('{from} → {to}: AMR 없음', { from: name, to: this.nameOf(k.to) }), detail: t('AMR 운반 경로지만 장면에 AMR이 없습니다') });
+          } else {
+            if (!hasStopNear(c.flow.at)) {
+              warnings.push({ level: 'warn', object: c.object, title: t('{name}: 반경 {m}m 내 AMR 정지 위치 없음', { name, m: nearM }), detail: t('근처에 AMR 정지 위치를 놓거나 AMR 인식 반경을 늘리세요') });
+            }
+            const target = this.componentOf(k.to);
+            if (target?.flow?.at && !hasStopNear(target.flow.at)) {
+              warnings.push({ level: 'warn', object: k.to, title: t('{name}: 반경 {m}m 내 AMR 정지 위치 없음', { name: this.nameOf(k.to), m: nearM }), detail: t('근처에 AMR 정지 위치를 놓거나 AMR 인식 반경을 늘리세요') });
+            }
+          }
+        }
+        if (k.by === 2 && !ops.length) {
+          errors.push({ level: 'error', object: c.object, title: t('{from} → {to}: 작업자 없음', { from: name, to: this.nameOf(k.to) }), detail: t('작업자 운반 경로지만 장면에 작업자가 없습니다') });
+        }
+      }
+    }
+    return { errors, warnings };
+  }
+
+  // Live DES state map for 3D mesh color overlay: maps station UIDs (and their
+  // hosted equipment root UIDs) to { state, bottleneck }.
+  stationStateMap() {
+    const states = new Map();
+    if (!this.cell.flow?.started) return { states, bottleneck: null };
+    const stations = this.cell.components.filter((c) => c.kind === 'station' && c.flow);
+    const load = (c) => (c.flow?.oee?.busy ?? 0) + (c.flow?.oee?.down ?? 0);
+    const top = stations.length > 1 && stations.some((c) => load(c) > 0)
+      ? stations.reduce((b, c) => (load(c) > load(b) ? c : b), stations[0])
+      : null;
+    for (const c of stations) {
+      const f = c.flow;
+      const state = f.state ?? (f.down ? 'down' : f.maint ? 'maint' : f.setup ? 'setup' : f.working ? 'working' : f.out ? 'blocked' : 'starved');
+      const info = { state, bottleneck: c === top };
+      states.set(c.object, info);
+      if (c.host != null) states.set(c.host, info);
+      const item = this.ctx.itemOf?.(c.object);
+      if (item?.root != null) states.set(item.root, info);
+    }
+    return { states, bottleneck: top?.object ?? null };
+  }
+
   // Each pallet's places and each chuck's seat, marked.
   // How hard each station works, once the flow has run: a disc over it
   // from green (idle) through yellow to red (always at work or down), and
-  // the busiest marked as the bottleneck.
+  // the busiest marked as the bottleneck with a highlight ring.
   drawLoads(at) {
     const stations = this.cell.components.filter((c) => c.kind === 'station' && c.flow?.oee && at.has(c.object));
     const load = (c) => (c.flow.oee.busy ?? 0) + (c.flow.oee.down ?? 0);
@@ -1693,6 +1860,7 @@ export class CellPanel {
     const top = stations.reduce((b, c) => (load(c) > load(b) ? c : b), stations[0]);
     for (const c of stations) {
       const u = Math.min(1, load(c));
+      const isBottleneck = c === top && stations.length > 1;
       // Green to yellow to red.
       const color = new THREE.Color().setHSL((1 - u) * 0.33, 0.85, 0.5);
       const [x, y, z] = at.get(c.object);
@@ -1703,11 +1871,22 @@ export class CellPanel {
       disc.position.set(x, y, z + 0.03);
       disc.renderOrder = 7;
       this.markers.add(disc);
+      if (isBottleneck) {
+        const box = this.ctx.bounds?.(c.host ?? c.object);
+        const radius = box && !box.isEmpty() ? Math.max(0.55, Math.min(2.6, Math.hypot(box.max.x - box.min.x, box.max.y - box.min.y) * 0.58)) : 0.75;
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(radius, radius + 0.12, 48),
+          new THREE.MeshBasicMaterial({ color: 0xff3b3b, transparent: true, opacity: 0.88, side: THREE.DoubleSide, depthTest: false }),
+        );
+        ring.position.set(x, y, 0.04);
+        ring.renderOrder = 8;
+        this.markers.add(ring);
+      }
       // Its name with its load, in one: two labels would cover each other.
-      const text = c === top && stations.length > 1 ? t('{name} · 병목', { name: tr(c.name) }) : tr(c.name);
+      const text = isBottleneck ? t('{name} · 병목', { name: tr(c.name) }) : tr(c.name);
       const size = this.signSize(at);
       if (this.showLabels) {
-        this.markers.add(this.label(text, x, y, z + 0.3 + size, c === top && stations.length > 1 ? 'bottleneck' : 'load', size));
+        this.markers.add(this.label(text, x, y, z + 0.3 + size, isBottleneck ? 'bottleneck' : 'load', size));
       }
     }
     return new Set(stations.map((c) => c.object));
@@ -1734,7 +1913,7 @@ export class CellPanel {
   }
 
   // Over each station once the flow has run, a sign of how it is doing:
-  // its state — RUN, IDLE, DOWN, 보전, BLOCKED — in its colour, the share
+  // its state — RUN, SETUP, STARVED, DOWN, 보전, BLOCKED — in its colour, the share
   // of the time it has worked, the cycles it has done and the parts in it
   // now against the most it may hold. A buffer: the parts in it.
   drawStatus(at) {
@@ -1747,7 +1926,7 @@ export class CellPanel {
       let state = '';
       let text;
       if (c.kind === 'station') {
-        state = f.down ? 'down' : f.maint ? 'maint' : f.working ? 'run' : f.out ? 'blocked' : f.unreachable ? 'unreach' : 'idle';
+        state = f.down ? 'down' : f.maint ? 'maint' : f.setup ? 'setup' : f.working ? 'run' : f.out ? 'blocked' : f.unreachable ? 'unreach' : 'starved';
         const busy = Math.round((f.oee?.busy ?? 0) * 100);
         text = t('가동 {busy}% · 처리 {made} · 안 {inside}', { busy, made: f.made ?? 0, inside: `${f.inside ?? 0}${f.holds ? `/${f.holds}` : ''}` });
       } else if (c.kind === 'sink') {
@@ -1941,6 +2120,8 @@ export class CellPanel {
   paintStatus(text, state) {
     const STATES = {
       run: ['RUN', '#2fbf71'],
+      setup: ['SETUP', '#e8833a'],
+      starved: ['STARVED', '#5a86b8'],
       idle: ['IDLE', '#6b7480'],
       down: ['DOWN', '#d9534f'],
       maint: [t('보전'), '#3d7fd9'],

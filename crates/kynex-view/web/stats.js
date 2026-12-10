@@ -230,12 +230,12 @@ export function costCards(flow, escapeHtml) {
 // Each station's OEE — availability × performance × quality — and its
 // parts good and scrapped, when a process flow ran.
 export function oeeTable(flow, escapeHtml) {
-  const rows = (flow?.stations ?? []).filter((s) => s.good + s.bad > 0);
+  const rows = (flow?.stations ?? []).filter((s) => s.good + s.bad > 0 || (s.blocked ?? 0) + (s.starved ?? 0) > 0);
   if (!rows.length) return '';
-  return `<section><h3>${t('스테이션 OEE')} <span class="muted">· ${t('가용성 × 성능 × 품질')}</span></h3><table class="st-table"><thead><tr><th>${t('스테이션')}</th><th>OEE</th><th>${t('가용성')}</th><th>${t('성능')}</th><th>${t('품질')}</th><th>${t('양품')}</th><th>${t('불량')}</th></tr></thead><tbody>${rows
+  return `<section><h3>${t('스테이션 OEE')} <span class="muted">· ${t('가용성 × 성능 × 품질 · 막힘/결핍')}</span></h3><table class="st-table"><thead><tr><th>${t('스테이션')}</th><th>OEE</th><th>${t('가용성')}</th><th>${t('성능')}</th><th>${t('품질')}</th><th>${t('막힘')}</th><th>${t('결핍')}</th><th>${t('양품')}</th><th>${t('불량')}</th></tr></thead><tbody>${rows
     .map(
       (s) =>
-        `<tr><td>${escapeHtml(tr(s.name))}</td><td><b>${pct(s.oee)}</b></td><td>${pct(s.availability)}</td><td>${pct(s.performance)}</td><td>${pct(s.quality)}</td><td>${s.good}</td><td>${s.bad}</td></tr>`,
+        `<tr><td>${escapeHtml(tr(s.name))}</td><td><b>${pct(s.oee)}</b></td><td>${pct(s.availability)}</td><td>${pct(s.performance)}</td><td>${pct(s.quality)}</td><td>${pct(s.blocked)}</td><td>${pct(s.starved)}</td><td>${s.good}</td><td>${s.bad}</td></tr>`,
     )
     .join('')}</tbody></table></section>`;
 }

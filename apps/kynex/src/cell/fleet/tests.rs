@@ -1291,3 +1291,57 @@ fn operator_walk_routes_around_blocking_equipment() {
     );
     let _ = dest;
 }
+
+#[test]
+fn configurable_amr_fleet_settings_control_reach_load_and_dispatch() {
+    // Place AMR stop 6 m away from the source (outside default 4 m NEAR).
+    let (doc, mut cell, u) = floor(&[
+        ("flow_source", 0.0, 0.0, json!({"feed": 2.0})),
+        ("flow_sink", 10.0, 0.0, json!({})),
+        ("amr", 6.0, 0.0, json!({"speed": 2.0})),
+        ("amr_stop", 6.0, 0.0, Value::Null),
+        ("amr_stop", 10.0, 0.0, Value::Null),
+    ]);
+    let (source, sink) = (u[0], u[1]);
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_next", "object": source.to_string(), "next": [sink.to_string()]}),
+    );
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_carrier", "object": source.to_string(), "to": sink.to_string(), "by": 1}),
+    );
+    // Partial update: raise amr_near to 7 m, lower amr_load to 1 s, set FIFO dispatch (1) & 30% low battery.
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_settings", "amr_load": 1.0, "amr_near": 7.0, "amr_low": 0.3, "amr_dispatch": 1}),
+    );
+    assert_eq!(cell.flow_cfg.amr_load_sec(), 1.0);
+    assert_eq!(cell.flow_cfg.amr_near_m(), 7.0);
+    assert!((cell.flow_cfg.amr_low_share() - 0.3).abs() < 1e-9);
+    assert_eq!(cell.flow_cfg.amr_dispatch, 1);
+    // Updating calendar separately must preserve AMR fleet settings.
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_settings", "warmup": 60.0}),
+    );
+    assert_eq!(cell.flow_cfg.amr_near_m(), 7.0);
+    assert_eq!(cell.flow_cfg.amr_load_sec(), 1.0);
+    // Now reset warmup to 0 and verify AMR picks up from 6 m stop and delivers!
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_settings", "warmup": 0.0}),
+    );
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
+    run(&mut cell, &doc, 0.0, 20.0);
+    assert!(
+        cell.flow_stats.sunk >= 1,
+        "AMR should serve stop 6 m away when amr_near=7 m (problem={:?})",
+        cell.flow_problem
+    );
+}

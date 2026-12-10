@@ -151,11 +151,11 @@ export class TimelinePanel {
     // The process flow as it stands: run, stopped and reset by the run
     // badge over the view and the toolbar's 처음으로, not here.
     this.flowState = null;
-    // The flow's settings, all of them each time: the calendar and the
-    // cost's figures.
-    for (const id of ['flow-work', 'flow-rest', 'flow-warmup', 'cost-hours', 'cost-years', 'cost-margin']) {
-      document.getElementById(id).addEventListener('change', () => {
-        const n = (id) => Number(document.getElementById(id).value) || 0;
+    // The flow's settings, all of them each time: the calendar, cost and AMR
+    // fleet figures.
+    for (const id of ['flow-work', 'flow-rest', 'flow-warmup', 'cost-hours', 'cost-years', 'cost-margin', 'amr-load', 'amr-near', 'amr-low', 'amr-dispatch']) {
+      document.getElementById(id)?.addEventListener('change', () => {
+        const n = (elId) => Number(document.getElementById(elId)?.value) || 0;
         post({
           op: 'flow_settings',
           work: n('flow-work'),
@@ -164,6 +164,10 @@ export class TimelinePanel {
           hours: n('cost-hours'),
           years: n('cost-years'),
           margin: n('cost-margin'),
+          amr_load: n('amr-load'),
+          amr_near: n('amr-near'),
+          amr_low: n('amr-low') > 0 ? Math.min(0.95, n('amr-low') / 100) : 0,
+          amr_dispatch: n('amr-dispatch'),
         }).then((a) => {
           if (!a.ok) this.ctx.toast(tr(a.error) || t('설정을 바꾸지 못했습니다'));
         });
@@ -328,9 +332,11 @@ export class TimelinePanel {
     if (!this.box.hidden) this.render();
   }
 
-  async flowOp(action) {
+  async flowOp(action, duration = 0) {
     try {
-      const answer = await post({ op: 'flow', action });
+      const req = { op: 'flow', action };
+      if (action === 'start' && duration > 0) req.duration = duration;
+      const answer = await post(req);
       if (!answer.ok) this.ctx.toast(tr(answer.error) || t('요청을 처리하지 못했습니다'));
     } catch (err) {
       this.ctx.toast(t('KYNEX에 요청하지 못했습니다: {error}', { error: err.message }));
@@ -340,17 +346,20 @@ export class TimelinePanel {
   // The `cell` event's process flow: shown when the cell has one.
   setFlow(cell) {
     const any = (cell.components ?? []).some((c) => c.flow);
+    const hasAmr = (cell.components ?? []).some((c) => c.kind === 'amr' || (c.flow?.carriers ?? []).some((k) => k.by === 1));
     const f = cell.flow;
     this.flowState = f;
     this.components = cell.components ?? [];
     document.getElementById('flow-bar').hidden = !any;
+    const amrBox = document.getElementById('flow-amr-cfg');
+    if (amrBox) amrBox.hidden = !hasAmr;
     if (!any || !f) return;
     const lead = f.lead_mean != null ? t(' · 리드타임 평균 {mean} s (최소 {min}, 최대 {max})', { mean: f.lead_mean.toFixed(1), min: f.lead_min.toFixed(1), max: f.lead_max.toFixed(1) }) : '';
     const amr = f.carrying ? t(' · 운반 {n}건', { n: f.carrying }) : '';
     // The calendar's fields, as KYNEX has them, unless being typed in.
     const set = (id, v) => {
       const el = document.getElementById(id);
-      if (document.activeElement !== el) el.value = v ? Math.round(v * 100) / 100 : '';
+      if (el && document.activeElement !== el) el.value = v ? Math.round(v * 100) / 100 : '';
     };
     set('flow-work', f.settings?.work);
     set('flow-rest', f.settings?.rest);
@@ -358,6 +367,11 @@ export class TimelinePanel {
     set('cost-hours', f.settings?.hours);
     set('cost-years', f.settings?.years);
     set('cost-margin', f.settings?.margin);
+    set('amr-load', f.settings?.amr_load);
+    set('amr-near', f.settings?.amr_near);
+    set('amr-low', f.settings?.amr_low ? Math.round(f.settings.amr_low * 100) : 0);
+    const disp = document.getElementById('amr-dispatch');
+    if (disp && document.activeElement !== disp) disp.value = String(f.settings?.amr_dispatch ?? 0);
     const now = f.resting ? t(' · 휴식 중') : f.warming ? t(' · 워밍업 중') : '';
     const by = (f.products ?? []).length > 1 ? ` · ${f.products.map((p) => `${tr(p.product)} ${p.sunk}`).join(' ')}` : '';
     const o = f.orders;

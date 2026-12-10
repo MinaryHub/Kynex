@@ -13,6 +13,17 @@ const t = tFor('page');
 export const here = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname);
 
 
+function openExternal(url) {
+  if (!url) return;
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 export class SystemPanel {
   constructor({ toast }) {
     this.toast = toast;
@@ -23,6 +34,23 @@ export class SystemPanel {
       const r = this.badge.getBoundingClientRect();
       showMenu(r.left, r.bottom + 6, this.updateEntries());
     });
+    this.versionEl = document.getElementById('version');
+    if (here && this.versionEl) {
+      this.versionEl.classList.add('clickable');
+      this.versionEl.setAttribute('role', 'button');
+      this.versionEl.tabIndex = 0;
+      const openMenu = () => {
+        const r = this.versionEl.getBoundingClientRect();
+        showMenu(r.left, r.bottom + 6, this.updateEntries());
+      };
+      this.versionEl.addEventListener('click', openMenu);
+      this.versionEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openMenu();
+        }
+      });
+    }
     this.panel = document.getElementById('share-panel');
     this.on = document.getElementById('share-on');
     this.on.addEventListener('change', () => this.setShared(this.on.checked));
@@ -32,24 +60,44 @@ export class SystemPanel {
 
   // ---- updates ---------------------------------------------------------------
 
+  syncVersionTitle() {
+    if (!here || !this.versionEl) return;
+    const base = this.versionEl.dataset.baseTitle || this.versionEl.textContent || 'KYNEX';
+    const u = this.update;
+    if (!u || u.kind === 'dev') {
+      this.versionEl.title = `${base} · ${t('KYNEX 업데이트')}`;
+      return;
+    }
+    const mode = u.kind === 'manual'
+      ? t('업데이트 알림 켜짐')
+      : (u.auto ? t('자동 업데이트 켜짐') : t('자동 업데이트 꺼짐'));
+    this.versionEl.title = `${base} · ${mode} (${t('눌러서 업데이트 메뉴 열기')})`;
+  }
+
   setUpdate(u) {
     const before = this.update?.state;
     this.update = u;
+    const newer = !!u.latest && u.latest !== u.current;
     const label = {
       available: t('새 버전 v{v}', { v: u.latest }),
       downloading: t('업데이트 내려받는 중…'),
       ready: t('업데이트 v{v} 준비됨', { v: u.latest }),
       installing: t('업데이트 설치 중…'),
+      error: newer ? t('업데이트 오류 (v{v})', { v: u.latest }) : null,
     }[u.state];
     this.badge.hidden = !here || !label;
     if (label) this.badge.textContent = label;
     this.badge.classList.toggle('busy', u.state === 'downloading' || u.state === 'installing');
-    this.badge.title = u.state === 'ready' ? t('다음에 KYNEX를 시작할 때 설치됩니다. 눌러서 지금 설치') : t('KYNEX 업데이트');
+    this.badge.classList.toggle('warn', u.state === 'error');
+    this.badge.title = u.state === 'ready'
+      ? t('다음에 KYNEX를 시작할 때 설치됩니다. 눌러서 지금 설치')
+      : (u.state === 'error' ? (tr(u.error) || t('업데이트하지 못했습니다')) : t('KYNEX 업데이트'));
+    this.syncVersionTitle();
     // Told once as it comes, not again on every reconnect.
     if (!here || !before || before === u.state) return;
     if (u.state === 'ready') this.toast(t('KYNEX v{v}를 내려받았습니다. 다음에 시작할 때 설치되며, 버전 옆 단추로 지금 설치할 수 있습니다', { v: u.latest }));
     if (u.state === 'latest' && this.checking) this.toast(t('최신 버전입니다 (v{v})', { v: u.current }));
-    if (u.state === 'error' && this.checking) this.toast(t('업데이트: {error}', { error: tr(u.error) }));
+    if (u.state === 'error' && (this.checking || newer)) this.toast(t('업데이트: {error}', { error: tr(u.error) }));
     if (u.state !== 'checking') this.checking = false;
   }
 
@@ -76,15 +124,27 @@ export class SystemPanel {
     if (newer && (u.kind === 'setup' || u.kind === 'portable')) {
       entries.push({ label: t('지금 업데이트하고 다시 시작'), run: () => this.install() });
     }
+    if (newer && u.asset_url && (u.kind === 'manual' || u.state === 'error')) {
+      entries.push({
+        label: t('설치 파일 내려받기 ({name})', { name: u.asset_name || `v${u.latest}` }),
+        run: () => openExternal(u.asset_url),
+      });
+    }
     if (u.kind === 'manual') {
-      entries.push({ label: t('이 설치(MSI 등)는 자동으로 바꾸지 않습니다'), disabled: true });
+      const isApk = typeof u.asset_name === 'string' && u.asset_name.endsWith('.apk');
+      entries.push({
+        label: isApk ? t('Android 앱은 내려받은 APK를 열어 업데이트합니다') : t('이 설치(MSI 등)는 자동으로 바꾸지 않습니다'),
+        disabled: true,
+      });
     }
     if (newer || u.kind === 'manual') {
-      entries.push({ label: t('릴리스 페이지 열기'), run: () => window.open(u.page, '_blank', 'noopener') });
+      entries.push({ label: t('릴리스 페이지 열기'), run: () => openExternal(u.page) });
     }
     entries.push({ label: t('지금 확인'), disabled: u.state === 'checking' || u.state === 'downloading', run: () => this.check() });
-    // On: a new version fetched ahead, installed as KYNEX next starts.
-    entries.push({ label: t('자동 업데이트'), checked: !!u.auto, run: () => this.setAuto(!u.auto) });
+    if (u.kind === 'setup' || u.kind === 'portable') {
+      // On: a new version fetched ahead, installed as KYNEX next starts.
+      entries.push({ label: t('자동 업데이트'), checked: !!u.auto, run: () => this.setAuto(!u.auto) });
+    }
     return entries;
   }
 

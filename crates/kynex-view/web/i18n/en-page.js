@@ -494,4 +494,11 @@ export default {
   '모델 검증 경고 {n}건 · 툴바의 ⚠ 버튼에서 확인할 수 있습니다': '{n} validation warning(s) · click ⚠ in the toolbar to inspect',
   '목표 시간 {h}시간 실행 시작 (도달 시 자동 정지)': 'Started timed run for {h} h (auto-stops on completion)',
   '완성': 'Done',
+  '업데이트 알림 켜짐': 'Update notifications on',
+  '자동 업데이트 켜짐': 'Auto-update on',
+  '자동 업데이트 꺼짐': 'Auto-update off',
+  '눌러서 업데이트 메뉴 열기': 'click to open update menu',
+  '업데이트 오류 (v{v})': 'Update error (v{v})',
+  '설치 파일 내려받기 ({name})': 'Download installer ({name})',
+  'Android 앱은 내려받은 APK를 열어 업데이트합니다': 'On Android, open the downloaded APK to update',
 };

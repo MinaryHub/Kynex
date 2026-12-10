@@ -28,6 +28,7 @@ pub fn build_id() -> String {
         "/menu.js",
         "/chat.js",
         "/system.js",
+        "/table.js",
         "/ui.js",
         "/i18n.js",
         "/i18n/en-page.js",

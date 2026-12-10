@@ -926,7 +926,9 @@ function connect() {
     const shown = document.getElementById('version');
     if (shown && version) {
       shown.textContent = `v${version}`;
-      shown.title = `KYNEX ${version}${commit ? ` (${commit})` : ''}`;
+      shown.dataset.baseTitle = `KYNEX ${version}${commit ? ` (${commit})` : ''}`;
+      shown.title = shown.dataset.baseTitle;
+      systemPanel.syncVersionTitle();
     }
     if (servedBy && servedBy !== build) location.reload();
     servedBy = build;

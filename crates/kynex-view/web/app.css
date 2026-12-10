@@ -1318,6 +1318,18 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .help-tip { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); }
 
 /* ---- KYNEX's updates, by the version ---------------------------------------- */
+.brand-version.clickable {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.brand-version.clickable:hover {
+  background: var(--panel-2);
+  border-color: var(--line-2);
+  color: var(--text);
+}
 .update-btn {
   margin-left: 8px;
   padding: 2px 8px;
@@ -1331,6 +1343,8 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 }
 .update-btn:hover { background: rgba(61, 220, 132, 0.22); }
 .update-btn.busy { border-color: var(--line-2); background: transparent; color: var(--muted); }
+.update-btn.warn { border-color: rgba(242, 181, 60, 0.55); background: rgba(242, 181, 60, 0.14); color: var(--warn); }
+.update-btn.warn:hover { background: rgba(242, 181, 60, 0.24); }
 .update-btn[hidden] { display: none; }
 
 /* ---- the viewer shared with tablets and phones ------------------------------ */

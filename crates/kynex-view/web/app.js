@@ -20,6 +20,7 @@ import { mountHelp } from '/help.js';
 import { ChatPanel } from '/chat.js';
 import { SystemPanel, here } from '/system.js';
 import { TablePanel } from '/table.js';
+import { ConvenienceHub } from '/convenience.js';
 import { tFor, tr, getLang, setLang, translatePage } from './i18n.js';
 
 const t = tFor('page');
@@ -1247,9 +1248,33 @@ function equipmentNear(uid, host) {
   }
   return out.sort((a, b) => a.d - b.d).slice(0, 12);
 }
+function selectedTargets() {
+  const out = [];
+  const add = (u) => u != null && !out.includes(u) && out.push(u);
+  const primary = libraryPanel?.selectedItem()?.root ?? roleObject(selected);
+  add(primary);
+  for (const r of group) add(r);
+  return out;
+}
+
+function upstreamForAutoLink() {
+  if (selected == null || group.size > 0) return null;
+  const item = libraryPanel.itemOf(selected);
+  const root = item?.root ?? roleObject(selected);
+  if (root == null) return null;
+  if (cellPanel.isRobot(root) || cellPanel.isAmr(root)) return null;
+  const piece = cellPanel.pieceOf([selected, root], root);
+  if (!piece || piece.structure) return null;
+  const kind = piece.c?.kind ?? '';
+  if (['sink', 'amr_stop', 'operator', 'infeed', 'outfeed', 'fence'].includes(kind)) return null;
+  if (['source', 'station', 'buffer', 'conveyor', 'cnc', 'molder'].includes(kind)) return root;
+  return cellPanel.isProcessingMachine(root) ? root : null;
+}
+
 const cellPanel = new CellPanel({
   scene,
   selected: () => roleObject(selected),
+  selectedTargets: () => selectedTargets(),
   toast,
   escapeHtml,
   select: (uid) => select(uid),
@@ -1359,6 +1384,7 @@ const libraryPanel = new LibraryPanel({
   hideUnder: (root, hidden) => hideUnder(root, hidden),
   bounds: (uid) => bounds(uid),
   unhideAll: () => batch.hide([...batch.hidden], false),
+  upstreamForAutoLink: () => upstreamForAutoLink(),
   select,
   pick,
   toast,
@@ -1376,6 +1402,36 @@ const tablePanel = new TablePanel({
   toast,
   escapeHtml,
 });
+
+const convenienceHub = new ConvenienceHub({
+  libraryPanel,
+  cellPanel,
+  robotPanel,
+  floorPanel,
+  tablePanel,
+  running,
+  refuseWhileRunning: () => refuseWhileRunning(),
+  select,
+  frame,
+  cameraTarget: () => new THREE.Vector3(controls.target.x, controls.target.y, 0),
+  actions: () => [
+    { label: t('표준 라인·셀 마법사'), hint: t('직렬·텐딩·AMR·병렬'), keywords: 'wizard line cell 마법사 라인 셀 템플릿', run: () => convenienceHub.openWizard() },
+    { label: t('설비 파라미터 표'), hint: 'CSV', keywords: 'table parameter 표 파라미터 일괄 엑셀', run: () => tablePanel.open() },
+    { label: t('모델 검증'), hint: '⚠', keywords: 'validate check 검증 오류 경고', run: () => openValidation(false) },
+    { label: cellPanel.linking() ? t('연결 모드 끝') : t('연결 모드 시작'), hint: 'Shift+C', keywords: 'link flow 연결 화살표 물류', run: () => (cellPanel.linking() ? cellPanel.stopLinking() : cellPanel.startLinking()) },
+    { label: t('부지 도면 · 2점 거리 맞춤'), hint: t('배치도'), keywords: 'floor plan scale 부지 도면 스케일 거리', run: () => { floorPanel.panel.hidden = false; } },
+    { label: running() ? t('실행 일시정지 / 재개') : t('시뮬레이션 실행'), hint: 'Space', keywords: 'run play start pause 실행 시작 일시정지', run: () => playPause() },
+    { label: t('처음으로 초기화'), hint: 'Home', keywords: 'reset stop 초기화 정지', run: () => resetRun() },
+    { label: t('화면 맞춤'), hint: 'F', keywords: 'fit frame zoom 화면 맞춤 전체', run: () => frame() },
+    { label: t('3D 설비 상태 색 토글'), hint: 'S', keywords: 'state color oee 상태 색 병목', run: () => setToggle('states', !view.states) },
+    { label: t('타임라인 · 통계 · 시나리오 패널'), hint: t('하단 패널'), keywords: 'timeline stats scenario 타임라인 통계 시나리오', run: () => setToggle('timeline', !view.timeline) },
+  ],
+  escapeHtml,
+  toast,
+});
+robotPanel.onAutoTeach = (r) => convenienceHub.openAutoTeach(r);
+document.getElementById('open-wizard')?.addEventListener('click', () => convenienceHub.openWizard());
+document.getElementById('cmd-palette-btn')?.addEventListener('click', () => convenienceHub.openPalette());
 
 // Each side panel's pages: on the left the scene's tree and the library,
 // on the right the robots and the AI chat.
@@ -1466,6 +1522,7 @@ function setGroup(roots) {
     if (at != null && (was.has(at) || group.has(at))) highlight(uid);
   }
   libraryPanel.groupChanged();
+  if (selected != null) cellPanel.showFor(roleObject(selected));
 }
 
 // A Ctrl- or Shift-click on equipment: into the group, or out of it. The
@@ -2226,11 +2283,101 @@ document.getElementById('tree').addEventListener('contextmenu', (e) => {
   if (entries) showMenu(e.clientX, e.clientY, entries);
 });
 
+// Shift+drag marquee box selection over the 3D viewport.
+let marquee = null;
+const marqueeEl = document.getElementById('marquee-box');
+canvas.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (
+      e.button !== 0 ||
+      !e.shiftKey ||
+      running() ||
+      cellPanel.linking() ||
+      view.interact ||
+      view.measure ||
+      floorPanel.calibrating() ||
+      libraryPanel.armed ||
+      libraryPanel.ownsPointer() ||
+      robotPanel.ownsPointer() ||
+      libraryPanel.gizmoAxis()
+    ) {
+      return;
+    }
+    const marker = markerAt(e.clientX, e.clientY);
+    if (marker?.handle || marker?.tip || marker?.badge || marker?.robot != null) return;
+    marquee = { x0: e.clientX, y0: e.clientY, active: false };
+  },
+  true,
+);
+window.addEventListener('pointermove', (e) => {
+  if (!marquee) return;
+  const dx = e.clientX - marquee.x0;
+  const dy = e.clientY - marquee.y0;
+  if (!marquee.active) {
+    if (Math.hypot(dx, dy) < 7) return;
+    marquee.active = true;
+    linkDrag = null;
+    down = null;
+    controls.enabled = false;
+  }
+  const r = host.getBoundingClientRect();
+  const x1 = Math.max(r.left, Math.min(r.right, marquee.x0));
+  const y1 = Math.max(r.top, Math.min(r.bottom, marquee.y0));
+  const x2 = Math.max(r.left, Math.min(r.right, e.clientX));
+  const y2 = Math.max(r.top, Math.min(r.bottom, e.clientY));
+  marqueeEl.style.left = `${Math.min(x1, x2) - r.left}px`;
+  marqueeEl.style.top = `${Math.min(y1, y2) - r.top}px`;
+  marqueeEl.style.width = `${Math.abs(x2 - x1)}px`;
+  marqueeEl.style.height = `${Math.abs(y2 - y1)}px`;
+  marqueeEl.hidden = false;
+});
+window.addEventListener('pointerup', (e) => {
+  if (!marquee) return;
+  const m = marquee;
+  marquee = null;
+  marqueeEl.hidden = true;
+  if (!m.active) return;
+  controls.enabled = true;
+  const minX = Math.min(m.x0, e.clientX);
+  const maxX = Math.max(m.x0, e.clientX);
+  const minY = Math.min(m.y0, e.clientY);
+  const maxY = Math.max(m.y0, e.clientY);
+  const rect = canvas.getBoundingClientRect();
+  const picked = [];
+  for (const item of libraryPanel.library.items ?? []) {
+    if (libraryPanel.hidden.has(item.id)) continue;
+    const box = boxUnder(item.root);
+    if (box.isEmpty()) continue;
+    const center = box.getCenter(new THREE.Vector3()).project(camera);
+    if (center.z > 1) continue;
+    const sx = rect.left + ((center.x + 1) * 0.5) * rect.width;
+    const sy = rect.top + ((1 - center.y) * 0.5) * rect.height;
+    if (sx >= minX && sx <= maxX && sy >= minY && sy <= maxY) picked.push(item.root);
+  }
+  if (!picked.length) {
+    toast(t('영역 안에 설비가 없습니다'));
+    return;
+  }
+  const merged = selected != null && libraryPanel.selectedItem()?.root
+    ? [...new Set([libraryPanel.selectedItem().root, ...group, ...picked])]
+    : picked;
+  select(merged[0], { keep: merged.length > 1 ? merged : [] });
+  toast(t('장비 {n}개를 선택했습니다', { n: merged.length }));
+});
+
 canvas.addEventListener('pointerdown', (e) => (down = { x: e.clientX, y: e.clientY }));
 canvas.addEventListener('pointerup', (e) => {
   if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4 || e.button !== 0) return;
   if (robotPanel.ownsPointer() || libraryPanel.ownsPointer()) return;
-  if (libraryPanel.clicked(e.clientX, e.clientY)) return;
+  if (floorPanel.calibrating()) {
+    const r0 = canvas.getBoundingClientRect();
+    ray.setFromCamera(new THREE.Vector2(((e.clientX - r0.left) / r0.width) * 2 - 1, -((e.clientY - r0.top) / r0.height) * 2 + 1), camera);
+    const pt = ray.ray.intersectPlane(_floor, new THREE.Vector3());
+    if (pt) floorPanel.pickPoint(pt);
+    return;
+  }
+  if (libraryPanel.clicked(e.clientX, e.clientY, e.shiftKey)) return;
   const r = canvas.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
   const targets = [...gizmos.values()].filter((g) => g.visible);
@@ -2618,6 +2765,8 @@ function toolsMenu(b) {
     { label: t('측정'), hint: 'M', checked: !!view.measure, run: () => setToggle('measure', !view.measure) },
     { label: t('상호작용 (문·관절 끌기)'), hint: 'I', checked: !!view.interact, run: () => setToggle('interact', !view.interact) },
     { sep: true },
+    { label: t('표준 라인·셀 마법사'), run: () => convenienceHub.openWizard() },
+    { label: t('빠른 명령·장비 찾기'), hint: 'Ctrl+K', run: () => convenienceHub.openPalette() },
     { label: t('설비 파라미터 표'), run: () => tablePanel.open() },
     { label: t('모델 검증'), run: () => openValidation(false) },
     { sep: true },
@@ -2775,9 +2924,41 @@ document.addEventListener(
 window.addEventListener(
   'keydown',
   (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      convenienceHub.openPalette();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && !running()) {
+      const k = e.key.toLowerCase();
+      if (k === 'c') {
+        e.preventDefault();
+        cellPanel.copyRole();
+        return;
+      }
+      if (k === 'v') {
+        e.preventDefault();
+        cellPanel.pasteRole();
+        return;
+      }
+    }
     if (e.key !== 'Escape') return;
+    if (convenienceHub.anyOpen()) {
+      convenienceHub.closeAll();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (!tablePanel.modal.hidden) {
       tablePanel.close();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (floorPanel.calibrating()) {
+      floorPanel.stopCalibrate();
+      toast(t('2점 거리 맞춤을 취소했습니다'));
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -2793,7 +2974,7 @@ window.addEventListener(
 );
 
 // A dialog open has the keys; text chosen on the page is copied as text.
-const modalOpen = () => !!document.querySelector('.modal:not([hidden])');
+const modalOpen = () => !!document.querySelector('.modal:not([hidden]), .table-modal:not([hidden])');
 window.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.target.matches('input, textarea, select') || modalOpen()) return;
   const k = e.key.toLowerCase();

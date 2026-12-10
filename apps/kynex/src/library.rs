@@ -1320,7 +1320,7 @@ impl Item {
         let local: Vec<(Plug, DVec3)> = match self.template.as_str() {
             "pedestal" => vec![(Plug::Mount, DVec3::Z * self.param("height"))],
             "amr" => vec![(Plug::Mount, DVec3::Z * self.param("height"))],
-            "conveyor" => {
+            "conveyor" | "bottle_conveyor" => {
                 let (l, h) = (self.param("length"), self.param("height"));
                 // Past each end by the frame's overhang: ends meet frame to
                 // frame.
@@ -1707,10 +1707,13 @@ impl Library {
                 price: 0.0,
             };
             let mut item = item;
-            let snapped = if req["snap"] == true {
-                self.snap(&mut item)
+            let (snapped, snapped_flow) = if req["snap"] == true {
+                match self.snap(&mut item) {
+                    Some((name, flow)) => (Some(name), flow),
+                    None => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
             // Set down, when asked (placed or dragged on the page): not
             // where it is put exactly, as a height typed in or a plant
@@ -1718,13 +1721,20 @@ impl Library {
             if snapped.is_none() && req["settle"] == true {
                 self.settle(&mut item);
             }
+            let root = item.root_uid().to_string();
             let built = self.build(&item)?;
             roles.added = role_uids(&item, &built);
             roles.props = role_props(&item, &built);
             self.built.insert(item.id, (item.params.clone(), built));
             self.items.push(item);
             self.items_changed = true;
-            return Ok(json!({ "ok": true, "item": self.next, "snapped": snapped }));
+            return Ok(json!({
+                "ok": true,
+                "item": self.next,
+                "root": root,
+                "snapped": snapped,
+                "snapped_flow": snapped_flow.map(|(a, b)| [a.to_string(), b.to_string()]),
+            }));
         }
         // Items placed again beside themselves, `offset` along: of the same
         // template, size and turn. Their cell roles' settings go with them
@@ -1941,17 +1951,24 @@ impl Library {
                     item.yaw = yaw;
                 }
                 tilt(&mut item, &req)?;
-                let snapped = if req["snap"] == true {
-                    self.snap(&mut item)
+                let (snapped, snapped_flow) = if req["snap"] == true {
+                    match self.snap(&mut item) {
+                        Some((name, flow)) => (Some(name), flow),
+                        None => (None, None),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 if snapped.is_none() && req["settle"] == true {
                     self.settle(&mut item);
                 }
                 self.items[at] = item;
                 self.items_changed = true;
-                return Ok(json!({ "ok": true, "snapped": snapped }));
+                return Ok(json!({
+                    "ok": true,
+                    "snapped": snapped,
+                    "snapped_flow": snapped_flow.map(|(a, b)| [a.to_string(), b.to_string()]),
+                }));
             }
             "resize" => {
                 let mut item = self.items[at].clone();
@@ -2088,8 +2105,8 @@ impl Library {
 
     /// Moves `item` onto the connection point of another it is nearest,
     /// across the floor, if one fits within [`SNAP`]; returns that one's
-    /// name.
-    fn snap(&self, item: &mut Item) -> Option<String> {
+    /// name and, for belt connectors, the `(upstream, downstream)` root UIDs.
+    fn snap(&self, item: &mut Item) -> Option<(String, Option<(u64, u64)>)> {
         let flat = |v: DVec3| DVec3::new(v.x, v.y, 0.0).length();
         let customs = &self.customs;
         // Tilted, it meets nothing as it stands.
@@ -2115,7 +2132,12 @@ impl Library {
         let (at, yaw) = item.snapped_to(mine, other, theirs, customs);
         item.at = at;
         item.yaw = yaw;
-        Some(other.name.clone())
+        let flow = match mine {
+            Plug::BeltIn => Some((other.root_uid(), item.root_uid())),
+            Plug::BeltOut => Some((item.root_uid(), other.root_uid())),
+            Plug::Mount | Plug::Foot => None,
+        };
+        Some((other.name.clone(), flow))
     }
 
     /// Every item's roles, by the identities its objects have in the scene:

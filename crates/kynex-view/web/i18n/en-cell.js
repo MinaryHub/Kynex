@@ -384,4 +384,10 @@ export default {
   '근처에 AMR 정지 위치를 놓거나 AMR 인식 반경을 늘리세요': 'Place an AMR stop nearby or increase the AMR stop radius',
   '{from} → {to}: 작업자 없음': '{from} → {to}: no Operator in scene',
   '작업자 운반 경로지만 장면에 작업자가 없습니다': 'This link uses Operator transport, but no Operator is placed in the scene',
+  '설비 {n}개 일괄 적용': 'Bulk edit ({n} items)',
+  '설비 {n}개에 일괄 적용했습니다': 'Applied to {n} equipment items',
+  '복사할 셀 역할이 설정되어 있지 않습니다': 'No cell role is set on this equipment to copy',
+  '"{name}"의 역할·공정 설정을 복사했습니다': 'Copied role and settings from "{name}"',
+  '먼저 설비의 설정 복사를 누르세요': 'Click Copy settings on an equipment item first',
+  '설비 {n}개에 역할·공정 설정을 붙여넣었습니다': 'Pasted role and settings onto {n} equipment item(s)',
 };

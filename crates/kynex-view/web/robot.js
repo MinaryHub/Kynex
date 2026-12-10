@@ -562,6 +562,7 @@ export class RobotPanel {
               <button class="chip-btn" data-act="teach" data-kind="linear" title="${t('현재 자세를 직선 이동(MoveL) 지점으로 추가')}">+ MoveL</button>
               <button class="chip-btn" data-act="teach" data-kind="circular" title="${t('원호 이동(MoveC): 경유점 자세에서 한 번, 끝 자세에서 한 번 누릅니다')}">+ MoveC</button>
               <button class="chip-btn" data-act="edge" aria-pressed="false" title="${t('장면에서 부품의 모서리 가까이를 눌러, 그 모서리를 따라가는 경로(디버링·실링·용접)를 만듭니다')}">${t('모서리')}</button>
+              <button class="chip-btn" data-act="auto-teach" title="${t('공급·가공기·배출 설비를 골라 Pick & Place / 머신 텐딩 프로그램을 원클릭 자동 생성합니다')}">${t('자동 티칭')}</button>
               <select class="step-pick" data-opt="newstep" aria-label="${t('동작 추가')}" title="${t('고른 단계 다음에 동작을 넣습니다')}">
                 <option value="">${t('+ 동작')}</option>
                 <option value="grip">${t('그리퍼 잡기')}</option>
@@ -1666,6 +1667,8 @@ export class RobotPanel {
       this.send(r, { op: 'release', robot: r.root });
     } else if (act === 'handle') {
       this.showHandle(this.handleRoot === r.root ? null : r.root);
+    } else if (act === 'auto-teach') {
+      this.onAutoTeach?.(r);
     } else if (act === 'edge') {
       if (this.edge?.root === r.root) this.stopEdge();
       else {

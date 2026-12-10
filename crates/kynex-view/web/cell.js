@@ -242,6 +242,12 @@ export class CellPanel {
     ctx.scene.add(this.names);
     this.box = document.getElementById('insp-cell');
     this.kind = document.getElementById('cell-kind');
+    this.multiTag = document.getElementById('cell-multi-tag');
+    this.copyRoleBtn = document.getElementById('cell-copy-role');
+    this.pasteRoleBtn = document.getElementById('cell-paste-role');
+    this.copiedRole = null;
+    this.copyRoleBtn?.addEventListener('click', () => this.copyRole());
+    this.pasteRoleBtn?.addEventListener('click', () => this.pasteRole());
     this.roles();
     this.kind.addEventListener('change', () => this.setRole());
     this.box.addEventListener(
@@ -253,7 +259,7 @@ export class CellPanel {
       true,
     );
     this.box.addEventListener('change', (e) => {
-      if (e.target.dataset.prop) this.setRole();
+      if (e.target.dataset.prop) this.setRole(e.target.dataset.prop);
       // A source's mix, or a station's time for each product.
       if (e.target.dataset.mix !== undefined || e.target.dataset.cycle !== undefined) {
         const key = e.target.dataset.mix !== undefined ? 'mix' : 'cycle';
@@ -435,6 +441,13 @@ export class CellPanel {
   showFor(uid) {
     const { escapeHtml } = this.ctx;
     const c = this.componentOf(uid);
+    const targets = this.ctx.selectedTargets?.() ?? (uid != null ? [uid] : []);
+    if (this.multiTag) {
+      this.multiTag.hidden = targets.length <= 1;
+      if (targets.length > 1) this.multiTag.textContent = t('설비 {n}개 일괄 적용', { n: targets.length });
+    }
+    if (this.copyRoleBtn) this.copyRoleBtn.disabled = !c?.kind;
+    if (this.pasteRoleBtn) this.pasteRoleBtn.disabled = !this.copiedRole || !targets.length;
     this.roles(c?.kind ?? '');
     if (document.activeElement !== this.kind) this.kind.value = c?.kind ?? '';
     const fields = c ? FIELDS[c.kind] || [] : [];
@@ -1728,8 +1741,8 @@ export class CellPanel {
     this.send({ op: 'point', object, at: [p.x, p.y, p.z] }, () => this.ctx.toast(t('점을 정했습니다')));
   }
 
-  // The role as the inspector has it now, to KYNEX.
-  setRole() {
+  // The role as the inspector has it now, to KYNEX (single or multi-select).
+  setRole(changedProp = null) {
     const object = this.ctx.selected();
     if (object == null) return;
     const kind = this.kind.value || null;
@@ -1738,9 +1751,59 @@ export class CellPanel {
       const v = Number(input.value);
       if (Number.isFinite(v)) props[input.dataset.prop] = v / Number(input.dataset.scale);
     }
+    const targets = this.ctx.selectedTargets?.() ?? [object];
+    if (targets.length > 1) {
+      const req = changedProp && props[changedProp] !== undefined
+        ? { op: 'role_many', objects: targets.map(String), props: { [changedProp]: props[changedProp] } }
+        : { op: 'role_many', objects: targets.map(String), kind: kind ?? '', props: {} };
+      this.send(req, (a) => {
+        if (a.updated > 1) this.ctx.toast(t('설비 {n}개에 일괄 적용했습니다', { n: a.updated }));
+      });
+      return;
+    }
     // A new role starts from its own typical values, not another's fields.
     const same = this.componentOf(object)?.kind === kind;
     this.send({ op: 'role', object, kind, props: same ? props : {} });
+  }
+
+  copyRole() {
+    const object = this.ctx.selected();
+    if (object == null) return false;
+    const c = this.componentOf(object) ?? this.pieceOf([object], this.ctx.itemOf?.(object)?.root ?? null)?.c;
+    if (!c?.kind) {
+      this.ctx.toast(t('복사할 셀 역할이 설정되어 있지 않습니다'));
+      return false;
+    }
+    this.copiedRole = {
+      kind: c.kind,
+      props: { ...(c.props ?? {}) },
+      from: this.nameOf(c.object),
+    };
+    if (this.pasteRoleBtn) {
+      this.pasteRoleBtn.disabled = false;
+      this.pasteRoleBtn.title = `${this.copiedRole.from} (${c.kind})`;
+    }
+    this.ctx.toast(t('"{name}"의 역할·공정 설정을 복사했습니다', { name: this.copiedRole.from }));
+    return true;
+  }
+
+  pasteRole() {
+    if (!this.copiedRole) {
+      this.ctx.toast(t('먼저 설비의 설정 복사를 누르세요'));
+      return false;
+    }
+    const targets = this.ctx.selectedTargets?.() ?? [];
+    if (!targets.length) return false;
+    this.send(
+      {
+        op: 'role_many',
+        objects: targets.map(String),
+        kind: this.copiedRole.kind,
+        props: this.copiedRole.props,
+      },
+      (a) => this.ctx.toast(t('설비 {n}개에 역할·공정 설정을 붙여넣었습니다', { n: a.updated ?? targets.length })),
+    );
+    return true;
   }
 
   // Pre-run model validation: returns { errors, warnings } where each entry is

@@ -25,9 +25,93 @@ export class FloorPanel {
       if (!confirm(t('부지 도면을 지웁니다.'))) return;
       await this.send({ op: 'floor', action: 'clear' });
     });
+    this.calPoints = null;
+    this.calGroup = new THREE.Group();
+    this.calGroup.renderOrder = 12;
+    ctx.scene.add(this.calGroup);
+    this.calBtn = document.getElementById('floor-calibrate');
+    this.calBtn?.addEventListener('click', () => {
+      if (this.calibrating()) this.stopCalibrate();
+      else this.startCalibrate();
+    });
     for (const k of FIELDS) {
       document.getElementById(`floor-${k}`).addEventListener('change', () => this.place());
     }
+  }
+
+  calibrating() {
+    return this.calPoints != null;
+  }
+
+  startCalibrate() {
+    if (!this.state.image) return this.ctx.toast(t('먼저 도면 이미지를 불러오세요'));
+    this.calPoints = [];
+    this.clearCalMarks();
+    this.calBtn?.classList.add('on');
+    this.panel.hidden = true;
+    this.ctx.toast(t('2점 거리 맞춤: 도면 위의 첫 번째 기준점을 누르세요 (Esc: 취소)'));
+  }
+
+  stopCalibrate() {
+    this.calPoints = null;
+    this.clearCalMarks();
+    this.calBtn?.classList.remove('on');
+    this.ctx.redraw();
+  }
+
+  clearCalMarks() {
+    for (const ch of [...this.calGroup.children]) {
+      ch.removeFromParent();
+      ch.geometry?.dispose();
+      ch.material?.dispose();
+    }
+  }
+
+  pickPoint(worldPt) {
+    if (!this.calibrating() || !worldPt) return false;
+    const pt = new THREE.Vector3(worldPt.x, worldPt.y, 0.02);
+    this.calPoints.push(pt);
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.12, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xff8a3d, depthTest: false }),
+    );
+    dot.position.copy(pt);
+    this.calGroup.add(dot);
+    if (this.calPoints.length === 1) {
+      this.ctx.redraw();
+      this.ctx.toast(t('첫 번째 점을 찍었습니다 · 두 번째 기준점을 누르세요'));
+      return true;
+    }
+    const [a, b] = this.calPoints;
+    const measured = Math.hypot(b.x - a.x, b.y - a.y);
+    const line = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([a, b]),
+      new THREE.LineBasicMaterial({ color: 0xff8a3d, depthTest: false }),
+    );
+    this.calGroup.add(line);
+    this.ctx.redraw();
+    if (measured < 1e-3) {
+      this.stopCalibrate();
+      this.ctx.toast(t('두 점이 너무 가깝습니다. 다시 시도하세요'));
+      return true;
+    }
+    const raw = prompt(
+      t('두 점 사이의 실제 거리(m)를 입력하세요 (현재 도면상 {d} m):', { d: measured.toFixed(2) }),
+      measured.toFixed(2),
+    );
+    this.stopCalibrate();
+    if (raw == null) return true;
+    const real = Number(raw.trim());
+    if (!Number.isFinite(real) || real <= 0) {
+      this.ctx.toast(t('0보다 큰 거리(m)를 입력하세요'));
+      return true;
+    }
+    const curW = Number(this.state.width) || Number(document.getElementById('floor-width').value) || 20;
+    const nextW = Math.max(1, Math.round(curW * (real / measured) * 100) / 100);
+    document.getElementById('floor-width').value = nextW;
+    this.place();
+    this.ctx.toast(t('도면 실제 가로 크기를 {w} m로 맞췄습니다', { w: nextW }));
+    return true;
   }
 
   toggle() {
@@ -61,7 +145,7 @@ export class FloorPanel {
       const a = await response.json();
       if (!a.ok) return this.ctx.toast(tr(a.error) || t('도면을 불러오지 못했습니다'));
       this.framePending = true;
-      this.ctx.toast(t('도면을 깔았습니다. 실제 가로 길이(m)를 넣어 크기를 맞추세요'));
+      this.ctx.toast(t('도면을 깔았습니다. 실제 가로 길이(m)나 2점 거리 맞춤으로 크기를 맞추세요'));
     } catch (err) {
       this.ctx.toast(t('도면을 보내지 못했습니다: {error}', { error: err.message }));
     }
@@ -81,6 +165,7 @@ export class FloorPanel {
   setState(state) {
     this.state = state;
     const has = !!state.image;
+    if (!has && this.calibrating()) this.stopCalibrate();
     document.getElementById('floor-fields').hidden = !has;
     document.getElementById('floor-clear').hidden = !has;
     document.getElementById('floor-load').textContent = has ? t('다른 도면 불러오기') : t('도면 이미지 불러오기');

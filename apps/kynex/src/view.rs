@@ -560,7 +560,10 @@ impl Stage {
             }
             // Moving a robot by hand stops its program — that robot's, and
             // none if the request names none.
-            if matches!(op.as_str(), "jog" | "ik" | "release" | "goto") {
+            if matches!(
+                op.as_str(),
+                "jog" | "ik" | "release" | "goto" | "auto_teach"
+            ) {
                 if let Some(robot) = robot {
                     let before = self.runners.len();
                     self.runners.retain(|r| r.root != robot);
@@ -704,6 +707,9 @@ impl Stage {
                     }
                     None => serde_json::json!({ "ok": false, "error": "no file" }).to_string(),
                 }
+            } else if convenience::is_op(&op) {
+                touched = true;
+                self.convenience_op(doc, &op, &request.body)
             } else if library::is_op(&op) {
                 touched = true;
                 self.library_op(doc, &request.body)
@@ -1754,6 +1760,7 @@ impl Stage {
         let after = self.base.as_ref().unwrap_or(doc);
         self.cell.carry(&before, after);
         self.cell.forget(&roles.removed);
+        self.after_library_op(doc, body, &reply);
         reply
     }
 
@@ -2213,6 +2220,9 @@ fn edit_label(op: &str) -> &'static str {
         "steps_paste" => "단계 붙여넣기",
         "copy" => "구간 복제",
         "edge" | "edge_path" => "모서리 경로",
+        "auto_teach" => "자동 티칭",
+        "wizard" => "라인 마법사",
+        "role_many" => "일괄 셀 역할",
         "routine_new" | "routine_rename" | "routine_delete" => "루틴",
         "role" | "auto" => "셀 역할",
         "plc" | "signals" | "io" => "신호 연결",
@@ -2913,3 +2923,5 @@ mod tests {
         assert!(checks.due());
     }
 }
+
+mod convenience;

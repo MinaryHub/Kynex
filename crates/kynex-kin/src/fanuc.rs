@@ -262,6 +262,14 @@ pub fn tp(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, Stri
     if export.moves.is_empty() {
         return Err("프로그램에 지점이 없습니다".into());
     }
+    crate::post::check_pallets(export)?;
+    const MOST_PALLETS: usize = (SCRATCH_R - COUNT_R) as usize;
+    if export.pallets.len() > MOST_PALLETS {
+        return Err(format!(
+            "TP: 팔레트는 최대 {MOST_PALLETS}개까지입니다 (R[{COUNT_R}]–R[{}])",
+            SCRATCH_R - 1
+        ));
+    }
     let any = &export.moves[0].waypoint.positions;
     let base = kin.world_of(any, export.base).ok_or("no base frame")?;
     let flange = kin.world_of(any, export.flange).ok_or("no flange")?;
@@ -592,10 +600,11 @@ fn test(lines: &mut Lines, c: &crate::post::Cond) -> String {
 impl Lines {
     /// The register variable `name` is kept in.
     fn register(&mut self, name: &str) -> u32 {
-        let k = match self.vars.iter().position(|v| v == name) {
+        let clean = crate::post::var_ident(name);
+        let k = match self.vars.iter().position(|v| v == &clean) {
             Some(k) => k,
             None => {
-                self.vars.push(name.to_string());
+                self.vars.push(clean);
                 self.vars.len() - 1
             }
         };

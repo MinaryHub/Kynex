@@ -154,3 +154,42 @@ fn how_near_two_bodies_come_is_measured_in_the_world() {
     assert_eq!(uid, 2);
     assert!((d - 0.015).abs() < 1e-9, "{d}");
 }
+
+#[test]
+fn degenerate_shapes_singular_transforms_and_empty_obstacles_are_safe() {
+    let bad = Arc::new(Shape::new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 99], [0, 2, 3]],
+    ));
+    assert_eq!(bad.triangles(), 1);
+
+    let unit = cube(1.0);
+    let deg_body = at(1, &bad, 2.0, 0.0, 0.0);
+    let box_body = at(2, &unit, 0.0, 0.0, 0.0);
+    assert!(contact(&deg_body, &box_body).is_none());
+    let (d, p, q) = nearest(&deg_body, &box_body, 5.0).expect("finite distance");
+    assert!(d.is_finite() && p.is_finite() && q.is_finite());
+
+    let singular = Body {
+        uid: 3,
+        shape: unit.clone(),
+        world: DAffine3::from_scale(DVec3::new(1.0, 0.0, 1.0)),
+    };
+    assert!(contact(&singular, &box_body).is_none());
+    assert!(nearest(&singular, &box_body, 1.0).is_none());
+
+    let empty = Arc::new(Shape::new(Vec::new(), Vec::new()));
+    let obstacles = Obstacles::new(vec![
+        at(10, &empty, 0.0, 0.0, 0.0),
+        at(11, &unit, 0.4, 0.0, 0.0),
+    ]);
+    assert_eq!(obstacles.len(), 2);
+    let hits = obstacles.contacts(&box_body, |_| false);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, 11);
+}

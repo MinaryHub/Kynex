@@ -126,7 +126,10 @@ fn cond(c: &Cond) -> String {
         Cond::Input { port, on } => {
             format!("{} == {}", get_in(*port), if *on { "ON" } else { "OFF" })
         }
-        Cond::Var { name, cmp, value } => format!("kv_{name} {cmp} {value}"),
+        Cond::Var { name, cmp, value } => {
+            let var = crate::post::var_ident(name);
+            format!("kv_{var} {cmp} {value}")
+        }
     }
 }
 
@@ -189,6 +192,7 @@ pub fn drl(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, Str
     if export.moves.is_empty() {
         return Err("프로그램에 지점이 없습니다".into());
     }
+    crate::post::check_pallets(export)?;
     let any = &export.moves[0].waypoint.positions;
     let base = kin.world_of(any, export.base).ok_or("no base frame")?;
     let flange = kin.world_of(any, export.flange).ok_or("no flange")?;
@@ -223,7 +227,9 @@ pub fn drl(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, Str
             Op::Set { port, .. } | Op::Pulse { port, .. } => {
                 outputs.insert(*port);
             }
-            Op::Wait { port, .. } => {
+            Op::Wait { port, .. }
+            | Op::If(Cond::Input { port, .. })
+            | Op::While(Cond::Input { port, .. }) => {
                 inputs.insert(*port);
             }
             _ => {}
@@ -429,11 +435,14 @@ fn op_lines(op: &Op, export: &Export) -> Vec<String> {
                 "kynex_place_{pallet} = (kynex_place_{pallet} + 1) % {n}"
             )]
         }
-        Op::SetVar { name, value, add } => vec![if *add {
-            format!("kv_{name} = kv_{name} + {value}")
-        } else {
-            format!("kv_{name} = {value}")
-        }],
+        Op::SetVar { name, value, add } => {
+            let var = crate::post::var_ident(name);
+            vec![if *add {
+                format!("kv_{var} = kv_{var} + {value}")
+            } else {
+                format!("kv_{var} = {value}")
+            }]
+        }
         // Blocks are `Blocks::op`'s.
         Op::If(_) | Op::Else | Op::While(_) | Op::End => Vec::new(),
     }

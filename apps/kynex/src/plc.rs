@@ -411,6 +411,10 @@ impl Plc {
             s.problems.clear();
             s.drops = 0;
             s.dropped = None;
+            s.server_thumbprint = None;
+            if !same_server {
+                s.writes.clear();
+            }
         }
         if self.settings.on {
             let (shared, stop, settings) = (
@@ -1002,11 +1006,13 @@ fn run(settings: &Settings, shared: &Mutex<Shared>, stop: &AtomicBool) {
         }
         // Every state is written once on connecting.
         let mut written: BTreeMap<String, i64> = BTreeMap::new();
+        let mut write_problems: BTreeMap<String, String> = BTreeMap::new();
         while !stop.load(Ordering::Relaxed) {
             let (reads, writes) = {
                 let s = shared.lock().unwrap();
                 (s.reads.clone(), s.writes.clone())
             };
+            write_problems.retain(|addr, _| writes.contains_key(addr));
             let result = (|| -> Result<(BTreeMap<String, i64>, Vec<String>), String> {
                 let (got, mut problems) = conn.read(&reads)?;
                 let pending: Vec<(String, Kind, i64)> = writes
@@ -1015,11 +1021,32 @@ fn run(settings: &Settings, shared: &Mutex<Shared>, stop: &AtomicBool) {
                     .map(|(address, (kind, value))| (address.clone(), *kind, *value))
                     .collect();
                 if !pending.is_empty() {
-                    problems.extend(conn.write_batch(&pending)?);
+                    let batch_errs = conn.write_batch(&pending)?;
                     // Not tried again until it changes: a PLC that will not
-                    // take it is said so once, not hammered.
-                    for (address, _, value) in pending {
-                        written.insert(address, value);
+                    // take it is said so once, not hammered, while keeping
+                    // any refusal visible in `problems`.
+                    for (address, _, value) in &pending {
+                        write_problems.remove(address);
+                        let prefix_colon = format!("{address}:");
+                        let prefix_space = format!("{address} ");
+                        if let Some(err) = batch_errs.iter().find(|e| {
+                            e.starts_with(&prefix_colon)
+                                || e.starts_with(&prefix_space)
+                                || (pending.len() == 1 && !e.is_empty())
+                        }) {
+                            write_problems.insert(address.clone(), err.clone());
+                        }
+                        written.insert(address.clone(), *value);
+                    }
+                    for err in batch_errs {
+                        if !problems.contains(&err) {
+                            problems.push(err);
+                        }
+                    }
+                }
+                for err in write_problems.values() {
+                    if !problems.contains(err) {
+                        problems.push(err.clone());
                     }
                 }
                 Ok((got, problems))

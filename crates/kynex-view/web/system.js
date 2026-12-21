@@ -13,12 +13,25 @@ const t = tFor('page');
 export const here = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(location.hostname);
 
 
+function cmpVer(a, b) {
+  const pa = String(a ?? '').replace(/^v/i, '').split(/[.-]/).map((x) => Number(x) || 0);
+  const pb = String(b ?? '').replace(/^v/i, '').split(/[.-]/).map((x) => Number(x) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
 function openExternal(url) {
-  if (!url) return;
+  if (!url || !/^https?:\/\//i.test(String(url))) return;
+  if (here && window.chrome?.webview) {
+    ask({ op: 'open_url', url: String(url) });
+    return;
+  }
   const a = document.createElement('a');
   a.href = url;
   a.target = '_blank';
-  a.rel = 'noopener';
+  a.rel = 'noopener noreferrer';
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -77,7 +90,7 @@ export class SystemPanel {
   setUpdate(u) {
     const before = this.update?.state;
     this.update = u;
-    const newer = !!u.latest && u.latest !== u.current;
+    const newer = !!u.latest && cmpVer(u.latest, u.current) > 0;
     const label = {
       available: t('새 버전 v{v}', { v: u.latest }),
       downloading: t('업데이트 내려받는 중…'),
@@ -104,7 +117,7 @@ export class SystemPanel {
   // What the update menu says and offers, as things stand.
   updateEntries() {
     const u = this.update ?? {};
-    const newer = !!u.latest && ['available', 'downloading', 'ready', 'error'].includes(u.state) && u.latest !== u.current;
+    const newer = !!u.latest && ['available', 'downloading', 'ready', 'error'].includes(u.state) && cmpVer(u.latest, u.current) > 0;
     const status = {
       idle: t('아직 확인하지 않았습니다'),
       checking: t('확인하는 중…'),

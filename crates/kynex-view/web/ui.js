@@ -48,3 +48,28 @@ export function editing(box) {
   const at = document.activeElement;
   return !!box && !!at && at !== document.body && box.contains(at) && at.matches('input, select, textarea');
 }
+
+// Hands `data` (`Blob`, string, or typed array) to Android's native export
+// bridge when running inside the Android WebView, or triggers a standard
+// browser file download otherwise.
+export function saveBlob(data, filename, mime = 'application/octet-stream') {
+  const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
+  if (window.KynexAndroid?.saveExport) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result ?? '');
+      const comma = url.indexOf(',');
+      const b64 = comma >= 0 ? url.slice(comma + 1) : '';
+      window.KynexAndroid.saveExport(filename, blob.type || mime, b64);
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}

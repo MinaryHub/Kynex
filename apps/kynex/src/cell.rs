@@ -1354,9 +1354,9 @@ pub struct Cell {
     /// The AMRs (and people, turntables) the run was taken back from, put
     /// where they were placed: the viewers told once.
     sent_home: Vec<u64>,
-    /// Each PLC command as last read, by address: a command is given as
-    /// its address comes on.
-    plc_last: BTreeMap<(u64, String), bool>,
+    /// Each PLC command as last read, by (object, command key, address): a
+    /// command is given as its address comes on.
+    plc_last: BTreeMap<(u64, String, String), bool>,
     /// The signals shared with the PLC besides the machines', each one's
     /// value now, and each input's as last read (for its edges).
     signals: Vec<PlcSignal>,
@@ -1441,6 +1441,8 @@ pub struct Cell {
     /// links drawn, but neither drawn nor saved.
     hubs: BTreeMap<u64, Hub>,
     derived: std::collections::BTreeSet<(u64, u64)>,
+    /// Library object UIDs whose default role was explicitly cleared by the user.
+    cleared_roles: std::collections::BTreeSet<u64>,
     /// What the equipment placed cost, ten thousand won (the library's).
     investment: f64,
     charging: std::collections::BTreeSet<u64>,
@@ -1860,8 +1862,20 @@ fn part_named(doc: &Document, parent: ObjectId, word: &'static str) -> Option<Ob
 
 impl Cell {
     pub fn from_saved(saved: Vec<Value>) -> Self {
+        let mut cleared_roles = std::collections::BTreeSet::new();
+        for entry in &saved {
+            if let Some(list) = entry["cleared_roles"].as_array() {
+                for u in list
+                    .iter()
+                    .filter_map(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                {
+                    cleared_roles.insert(u);
+                }
+            }
+        }
         Self {
             pending: saved,
+            cleared_roles,
             ..Self::default()
         }
     }
@@ -1870,9 +1884,21 @@ impl Cell {
     /// by identity while the name agrees, or else by name.
     pub fn adopt(&mut self, doc: &Document) {
         let mut waiting = Vec::new();
+        let mut claimed: HashSet<u64> = HashSet::new();
         for saved in std::mem::take(&mut self.pending) {
             if saved["flow_settings"].is_object() {
                 self.flow_cfg = flow::Settings::of(&saved["flow_settings"]);
+                continue;
+            }
+            if let Some(cleared) = saved["cleared_roles"].as_array() {
+                for u in cleared
+                    .iter()
+                    .filter_map(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                {
+                    self.cleared_roles.insert(u);
+                }
+                self.components
+                    .retain(|c| !self.cleared_roles.contains(&c.object));
                 continue;
             }
             if let Some(robot) = saved["robot_hub"]
@@ -1898,20 +1924,29 @@ impl Cell {
             }
             let name = saved["name"].as_str().unwrap_or_default();
             let kind = saved["kind"].as_str().and_then(Kind::of);
-            let by_uid = saved["object"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|u| {
-                    id_of(doc, *u)
+            let saved_uid = saved["object"].as_str().and_then(|s| s.parse::<u64>().ok());
+            let by_uid = saved_uid.filter(|u| {
+                !claimed.contains(u)
+                    && id_of(doc, *u)
                         .and_then(|id| doc.object(id))
                         .is_some_and(|o| o.name == name)
-                });
-            let found = by_uid.or_else(|| {
-                doc.objects()
-                    .find(|(_, o)| o.name == name)
-                    .and_then(|(id, _)| doc.object_uid(id))
-                    .map(|u| u.raw())
             });
+            // Library-managed equipment has deterministic UIDs (`>= EQUIPMENT`), so a
+            // missing library child (e.g. "belt" or "machine") must not hijack a sibling
+            // item's child of the same name.
+            let found = by_uid.or_else(|| {
+                if saved_uid.is_some_and(|u| u >= crate::library::EQUIPMENT) {
+                    return None;
+                }
+                doc.objects()
+                    .filter(|(_, o)| o.name == name)
+                    .filter_map(|(id, _)| doc.object_uid(id).map(|u| u.raw()))
+                    .find(|u| !claimed.contains(u) && *u < crate::library::EQUIPMENT)
+            });
+            if let Some(u) = found {
+                claimed.insert(u);
+                self.cleared_roles.remove(&u);
+            }
             if let (Some(object), Some(next)) = (found, saved["next"].as_array()) {
                 let next: Vec<u64> = next
                     .iter()
@@ -2511,6 +2546,9 @@ impl Cell {
             })
             // The flow's calendar and warm-up, with the roles.
             .chain((!self.flow_cfg.is_default()).then(|| json!({ "flow_settings": self.flow_cfg.to_json() })))
+            .chain((!self.cleared_roles.is_empty()).then(|| json!({
+                "cleared_roles": self.cleared_roles.iter().map(u64::to_string).collect::<Vec<_>>(),
+            })))
             // The robots drawn as places in the flow.
             .chain(self.hubs.iter().filter(|(_, h)| !h.ins.is_empty() || !h.outs.is_empty()).map(|(r, h)| {
                 json!({
@@ -2611,7 +2649,9 @@ impl Cell {
     }
 
     pub fn ensure(&mut self, object: u64, name: String, kind: Kind) {
-        if self.components.iter().any(|c| c.object == object) {
+        if self.cleared_roles.contains(&object)
+            || self.components.iter().any(|c| c.object == object)
+        {
             return;
         }
         self.components.push(Component {
@@ -2819,12 +2859,138 @@ impl Cell {
         }
     }
 
-    /// Takes away the roles of objects that are gone from the scene.
+    /// Takes away the roles and runtime references of objects that are gone from the scene.
     pub fn forget(&mut self, objects: &[u64]) {
-        let before = self.components.len();
-        self.components.retain(|c| !objects.contains(&c.object));
-        if self.components.len() != before {
+        if objects.is_empty() {
+            return;
+        }
+        let gone: HashSet<u64> = objects.iter().copied().collect();
+        let before_comp = self.components.len();
+        let before_clear = self.cleared_roles.len();
+        self.components.retain(|c| !gone.contains(&c.object));
+        self.cleared_roles.retain(|u| !gone.contains(u));
+
+        let mut links_touched = false;
+        let prev_next = self.flow_next.len();
+        self.flow_next.retain(|k, _| !gone.contains(k));
+        if self.flow_next.len() != prev_next {
+            links_touched = true;
+        }
+        for next in self.flow_next.values_mut() {
+            let n0 = next.len();
+            next.retain(|n| !gone.contains(n));
+            links_touched |= next.len() != n0;
+        }
+        let prev_hubs = self.hubs.len();
+        self.hubs.retain(|r, _| !gone.contains(r));
+        if self.hubs.len() != prev_hubs {
+            links_touched = true;
+        }
+        for h in self.hubs.values_mut() {
+            let (i0, o0) = (h.ins.len(), h.outs.len());
+            h.ins.retain(|u| !gone.contains(u));
+            h.outs.retain(|u| !gone.contains(u));
+            links_touched |= h.ins.len() != i0 || h.outs.len() != o0;
+        }
+        self.rework
+            .retain(|k, v| !gone.contains(k) && !gone.contains(v));
+        self.recipes.retain(|k, _| !gone.contains(k));
+        for steps in self.recipes.values_mut() {
+            steps.retain(|s| !gone.contains(s));
+        }
+        self.carriers.retain(|(a, b), c| {
+            !gone.contains(a)
+                && !gone.contains(b)
+                && c.robot.is_none_or(|r| !gone.contains(&r))
+                && c.then.is_none_or(|t| !gone.contains(&t))
+        });
+        self.routes
+            .retain(|(a, b), _| !gone.contains(a) && !gone.contains(b));
+        self.shares
+            .retain(|(a, b), _| !gone.contains(a) && !gone.contains(b));
+        self.link_reach
+            .retain(|(a, b), _| !gone.contains(a) && !gone.contains(b));
+        self.unreachable
+            .retain(|(a, b), _| !gone.contains(a) && !gone.contains(b));
+
+        let prev_lanes = self.lanes.len();
+        self.lanes.retain(|k, _| !gone.contains(k));
+        let mut lanes_touched = self.lanes.len() != prev_lanes;
+        for l in self.lanes.values_mut() {
+            let l0 = l.len();
+            l.retain(|u| !gone.contains(u));
+            lanes_touched |= l.len() != l0;
+        }
+        self.lanes.retain(|_, l| !l.is_empty());
+
+        self.holds
+            .retain(|stop, amr| !gone.contains(stop) && !gone.contains(amr));
+        self.blocked
+            .retain(|amr, stop| !gone.contains(amr) && !gone.contains(stop));
+        self.rovers.retain(|u, _| !gone.contains(u));
+        self.energy.retain(|u, _| !gone.contains(u));
+        self.charging.retain(|u| !gone.contains(u));
+
+        let mut lost_parts: HashSet<u64> = HashSet::new();
+        self.jobs.retain(|j| {
+            let carrier_gone = j.amr.is_some_and(|a| gone.contains(&a))
+                || j.docked.is_some_and(|a| gone.contains(&a));
+            if carrier_gone && j.part != 0 {
+                lost_parts.insert(j.part);
+            }
+            !carrier_gone
+                && !gone.contains(&j.from)
+                && !gone.contains(&j.to)
+                && !j.robot.is_some_and(|r| gone.contains(&r))
+                && !j.handoff.is_some_and(|r| gone.contains(&r))
+        });
+
+        self.skills.retain(|k, _| !gone.contains(k));
+        for s in self.skills.values_mut() {
+            s.retain(|u| !gone.contains(u));
+        }
+        self.hosts
+            .retain(|k, v| !gone.contains(k) && !gone.contains(v));
+        self.mix.retain(|k, _| !gone.contains(k));
+        self.bags.retain(|k, _| !gone.contains(k));
+        self.orders.retain(|k, _| !gone.contains(k));
+        self.cycles.retain(|k, _| !gone.contains(k));
+        self.belt_room.retain(|k, _| !gone.contains(k));
+        self.shelf_tops.retain(|k, _| !gone.contains(k));
+        self.station_doors.retain(|k, _| !gone.contains(k));
+        self.station_door_wanted.retain(|k, _| !gone.contains(k));
+        self.machines.retain(|k, _| !gone.contains(k));
+        self.stations.retain(|k, _| !gone.contains(k));
+        self.fed.retain(|k, _| !gone.contains(k));
+        self.follows.retain(|k, _| !gone.contains(k));
+        self.plc_last.retain(|(u, _, _), _| !gone.contains(u));
+
+        // Remove parts held by a deleted gripper or carried by a deleted AMR.
+        let mut parts_removed = false;
+        self.parts.retain(|p| {
+            let drop_it =
+                p.held.is_some_and(|(g, _)| gone.contains(&g)) || lost_parts.contains(&p.uid);
+            if drop_it {
+                self.removed.push(p.uid);
+                parts_removed = true;
+            }
+            !drop_it
+        });
+        let live_parts: HashSet<u64> = self.parts.iter().map(|p| p.uid).collect();
+        self.slots
+            .retain(|part, (comp, _)| !gone.contains(comp) && live_parts.contains(part));
+        self.docks_seen = None;
+        self.door_stations = None;
+
+        if self.components.len() != before_comp
+            || self.cleared_roles.len() != before_clear
+            || links_touched
+            || lanes_touched
+        {
+            self.rederive_hubs();
             self.roles_changed = true;
+            self.changed = true;
+        } else if parts_removed {
             self.changed = true;
         }
     }
@@ -3090,8 +3256,21 @@ impl Cell {
                 // Its wiring stays while its kind does.
                 let was = self.components.iter().find(|c| c.object == object).cloned();
                 self.components.retain(|c| c.object != object);
-                if let Some(tag) = req["kind"].as_str() {
+                let next_tag = req["kind"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && *t != "none");
+                if let Some(tag) = next_tag {
                     let kind = Kind::of(tag).ok_or("unknown role")?;
+                    self.cleared_roles.remove(&object);
+                    if was.as_ref().is_some_and(|c| c.kind != kind) {
+                        self.machines.remove(&object);
+                        self.stations.remove(&object);
+                        self.rovers.remove(&object);
+                        self.fed.remove(&object);
+                        self.follows.remove(&object);
+                        self.plc_last.retain(|(u, _, _), _| *u != object);
+                    }
                     // What the request does not name stays as it was.
                     let mut props = was
                         .as_ref()
@@ -3117,6 +3296,39 @@ impl Cell {
                             .map(|c| c.plc)
                             .unwrap_or_default(),
                     });
+                } else {
+                    if object >= crate::library::EQUIPMENT {
+                        self.cleared_roles.insert(object);
+                    }
+                    self.machines.remove(&object);
+                    self.stations.remove(&object);
+                    self.rovers.remove(&object);
+                    self.fed.remove(&object);
+                    self.follows.remove(&object);
+                    self.plc_last.retain(|(u, _, _), _| *u != object);
+                }
+                if !self
+                    .components
+                    .iter()
+                    .any(|c| c.object == object && c.kind == Kind::Stop)
+                {
+                    self.lanes.remove(&object);
+                    for l in self.lanes.values_mut() {
+                        l.retain(|u| *u != object);
+                    }
+                    self.lanes.retain(|_, l| !l.is_empty());
+                    self.holds.remove(&object);
+                    self.blocked.retain(|_, s| *s != object);
+                }
+                if !self
+                    .components
+                    .iter()
+                    .any(|c| c.object == object && c.kind == Kind::Amr)
+                {
+                    self.holds.retain(|_, a| *a != object);
+                    self.blocked.remove(&object);
+                    self.energy.remove(&object);
+                    self.charging.remove(&object);
                 }
                 // No longer of the flow: links into it and out of it go —
                 // the flow would never send along them —; the robots' and
@@ -4080,10 +4292,10 @@ impl Cell {
                     continue;
                 };
                 let on = value != 0;
-                // Each machine its own: two on one address both take it.
+                // Each machine and command key its own: two on one address both take it.
                 let was = self
                     .plc_last
-                    .insert((c.object, address.clone()), on)
+                    .insert((c.object, key.clone(), address.clone()), on)
                     .unwrap_or(false);
                 if on && !was {
                     if let Some(command) = Command::of(key) {
@@ -4351,11 +4563,15 @@ impl Cell {
                     .components
                     .iter()
                     .any(|c| c.kind == Kind::Conveyor && c.props.feed > 0.0))
-            || self.machines.values().any(|m| {
-                m.machining.is_some()
-                    || (!m.held && m.opening && m.door < 1.0)
-                    || (!m.held && !m.opening && m.door > 0.0)
-                    || m.chuck != if m.clamped { 1.0 } else { 0.0 }
+            || self.machines.iter().any(|(uid, m)| {
+                !self
+                    .components
+                    .iter()
+                    .any(|c| c.object == *uid && c.mirror.is_some())
+                    && (m.machining.is_some()
+                        || (!m.held && m.opening && m.door < 1.0)
+                        || (!m.held && !m.opening && m.door > 0.0)
+                        || m.chuck != if m.clamped { 1.0 } else { 0.0 })
             })
     }
 
@@ -4597,6 +4813,9 @@ impl Cell {
             .cloned()
             .collect();
         let places = self.stop_places(doc);
+        if self.flow_on {
+            self.seed_stop_holds(doc, &places);
+        }
         // Each deck is where its own AMR is, which only its own turn below
         // moves: worked out once, not once an AMR.
         let decks = if amrs.is_empty() {
@@ -4675,10 +4894,11 @@ impl Cell {
                         };
                         let to = DVec3::new(p.x, p.y, r.at.z);
                         let need = to.distance(r.at);
-                        let can = c.props.speed * left;
+                        let speed = c.props.speed.max(0.01);
+                        let can = speed * left;
                         if need <= can {
                             r.at = to;
-                            left -= need / c.props.speed;
+                            left -= need / speed;
                             r.legs.remove(0);
                             // There: what it held on the way let go of.
                             let me = c.object;

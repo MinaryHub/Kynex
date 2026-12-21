@@ -135,7 +135,7 @@ impl Client {
         if u16::from_le_bytes([head[14], head[15]]) != self.invoke {
             return Err("XGT: 다른 요청의 응답입니다".into());
         }
-        if body.len() < 9 || u16::from_le_bytes([body[0], body[1]]) != command + 1 {
+        if body.len() < 8 || u16::from_le_bytes([body[0], body[1]]) != command + 1 {
             return Err("XGT: 응답 명령이 맞지 않습니다".into());
         }
         Ok(body)
@@ -257,8 +257,10 @@ impl Client {
 fn error_code(body: &[u8]) -> u16 {
     if body.len() >= 10 {
         u16::from_le_bytes([body[8], body[9]])
+    } else if let Some(&b) = body.get(8) {
+        u16::from(b)
     } else {
-        u16::from(body[8])
+        0xffff
     }
 }
 

@@ -209,6 +209,80 @@ impl Cell {
             .collect()
     }
 
+    /// Registers stop holds for stationary AMRs standing directly on a stop
+    /// (`< 0.05 m`) so approaching AMRs see the stop occupied and trigger
+    /// move-aside instead of overlapping at spawn stops.
+    pub(super) fn seed_stop_holds(&mut self, doc: &Document, places: &BTreeMap<u64, (DVec3, f64)>) {
+        let stationary: Vec<(u64, DVec3)> = self
+            .components
+            .iter()
+            .filter(|c| c.kind == Kind::Amr && c.mirror.is_none())
+            .filter(|c| !self.holds.values().any(|a| *a == c.object))
+            .filter_map(|c| {
+                let r = self.rover(doc, c)?;
+                r.legs.is_empty().then_some((c.object, r.at))
+            })
+            .collect();
+        for (amr, at) in stationary {
+            let at_xy = at.truncate();
+            if let Some((&stop, _)) = places
+                .iter()
+                .filter(|(s, (p, _))| {
+                    !self.holds.contains_key(s) && p.truncate().distance(at_xy) < 0.05
+                })
+                .min_by(|a, b| {
+                    a.1 .0
+                        .truncate()
+                        .distance(at_xy)
+                        .total_cmp(&b.1 .0.truncate().distance(at_xy))
+                })
+            {
+                self.holds.insert(stop, amr);
+            }
+        }
+    }
+
+    fn in_lane_network(&self, stop: u64) -> bool {
+        self.lanes.contains_key(&stop) || self.lanes.values().any(|l| l.contains(&stop))
+    }
+
+    /// Entry stop onto the lane graph from floor position `from`: if already
+    /// standing on a network stop (`< 0.05 m`), start from that stop;
+    /// otherwise prefer the nearest network stop with outgoing lanes.
+    fn network_entry(
+        &self,
+        places: &BTreeMap<u64, (DVec3, f64)>,
+        from: DVec3,
+        goal: Option<u64>,
+    ) -> Option<u64> {
+        let from_xy = from.truncate();
+        let d_of = |n: &u64| {
+            places
+                .get(n)
+                .map_or(f64::INFINITY, |(p, _)| p.truncate().distance(from_xy))
+        };
+        if let Some(here) = places
+            .keys()
+            .copied()
+            .filter(|n| self.in_lane_network(*n) && d_of(n) < 0.05)
+            .min_by(|a, b| d_of(a).total_cmp(&d_of(b)))
+        {
+            return Some(here);
+        }
+        places
+            .keys()
+            .copied()
+            .filter(|n| self.lanes.contains_key(n) || Some(*n) == goal)
+            .min_by(|a, b| d_of(a).total_cmp(&d_of(b)))
+            .or_else(|| {
+                places
+                    .keys()
+                    .copied()
+                    .filter(|n| self.in_lane_network(*n))
+                    .min_by(|a, b| d_of(a).total_cmp(&d_of(b)))
+            })
+    }
+
     /// The legs from `from` to stop `stop` along the lanes: to the stop of
     /// the network nearest, then stop by stop the shortest way, and turned
     /// as the stop faces. None if the lanes do not lead there; straight
@@ -228,20 +302,11 @@ impl Cell {
         let places = self.stop_places(doc);
         let &(to, facing) = places.get(&stop).ok_or("no such stop")?;
         let mut legs = Vec::new();
-        let in_network = |n: &u64| self.lanes.contains_key(n);
-        let path: Vec<u64> = if self.lanes.is_empty() || !in_network(&stop) {
+        let path: Vec<u64> = if self.lanes.is_empty() || !self.in_lane_network(stop) {
             vec![stop]
         } else {
-            let start = places
-                .iter()
-                .filter(|(n, _)| in_network(n))
-                .min_by(|a, b| {
-                    a.1 .0
-                        .truncate()
-                        .distance(from.truncate())
-                        .total_cmp(&b.1 .0.truncate().distance(from.truncate()))
-                })
-                .map(|(n, _)| *n)
+            let start = self
+                .network_entry(&places, from, Some(stop))
                 .ok_or("no stop on the lanes")?;
             // Dijkstra, the graph being small.
             let mut dist: BTreeMap<u64, f64> = BTreeMap::new();
@@ -368,19 +433,17 @@ impl Cell {
         places: &BTreeMap<u64, (DVec3, f64)>,
         from: DVec3,
     ) -> BTreeMap<u64, f64> {
-        let from = from.truncate();
+        let from_xy = from.truncate();
         let straight = |n: &u64| {
             places
                 .get(n)
-                .map_or(f64::INFINITY, |p| p.0.truncate().distance(from))
+                .map_or(f64::INFINITY, |p| p.0.truncate().distance(from_xy))
         };
         let mut dist: BTreeMap<u64, f64> = places.keys().map(|n| (*n, straight(n))).collect();
-        let start = places
-            .keys()
-            .filter(|n| self.lanes.contains_key(*n))
-            .min_by(|a, b| straight(a).total_cmp(&straight(b)))
-            .copied();
-        let Some(start) = start else {
+        if self.lanes.is_empty() {
+            return dist;
+        }
+        let Some(start) = self.network_entry(places, from, None) else {
             return dist;
         };
         // Dijkstra over the network, the graph being small.
@@ -408,7 +471,7 @@ impl Cell {
         }
         // On the network, only along it: a stop it does not reach, never.
         for (n, d) in dist.iter_mut() {
-            if self.lanes.contains_key(n) || self.lanes.values().any(|l| l.contains(n)) {
+            if self.in_lane_network(*n) {
                 *d = lane.get(n).copied().unwrap_or(f64::INFINITY);
             }
         }
@@ -558,6 +621,9 @@ impl Cell {
     pub(super) fn fleet_care(&mut self, doc: &Document, dt: f64) -> bool {
         let mut changed = false;
         let places = self.stop_places(doc);
+        if self.flow_on {
+            self.seed_stop_holds(doc, &places);
+        }
         let chargers: Vec<u64> = self
             .components
             .iter()
@@ -583,8 +649,9 @@ impl Cell {
                     .is_some_and(|(p, _)| p.truncate().distance(r.at.truncate()) < 0.05)
             });
             if idle && at_charger.is_some() && self.charging.contains(&c.object) {
+                let charge_min = c.props.charge.max(0.01);
                 let e = self.energy.entry(c.object).or_insert(1.0);
-                *e = (*e + dt / (c.props.charge * 60.0)).min(1.0);
+                *e = (*e + dt / (charge_min * 60.0)).min(1.0);
                 if *e >= 0.95 {
                     self.charging.remove(&c.object);
                     changed = true;
@@ -596,25 +663,51 @@ impl Cell {
                 && !busy
                 && !self.charging.contains(&c.object)
             {
-                let nearest = chargers
-                    .iter()
-                    .filter_map(|s| {
-                        Some((*s, places.get(s)?.0.truncate().distance(r.at.truncate())))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(s, _)| s);
-                match nearest {
-                    Some(s) => {
-                        if self.send(doc, c.object, s).is_ok() {
-                            self.charging.insert(c.object);
-                            changed = true;
+                if chargers.is_empty() {
+                    self.flow_problem = Some(format!(
+                        "{}: 배터리가 떨어져 가는데 충전소가 없습니다",
+                        c.name
+                    ));
+                } else {
+                    let dists = self.lane_distances(&places, r.at);
+                    let taken = |s: &u64| {
+                        self.holds.get(s).is_some_and(|a| *a != c.object)
+                            || self.rovers.iter().any(|(a, o)| {
+                                *a != c.object
+                                    && o.legs.iter().rev().find_map(|l| match l {
+                                        Leg::Via(n) => Some(*n),
+                                        _ => None,
+                                    }) == Some(*s)
+                            })
+                    };
+                    let mut candidates: Vec<(u64, bool, f64)> = chargers
+                        .iter()
+                        .filter_map(|s| {
+                            let d = dists.get(s).copied().unwrap_or(f64::INFINITY);
+                            d.is_finite().then_some((*s, taken(s), d))
+                        })
+                        .collect();
+                    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+                    let mut sent = false;
+                    let mut last_err = None;
+                    for (s, _, _) in candidates {
+                        match self.send(doc, c.object, s) {
+                            Ok(()) => {
+                                self.charging.insert(c.object);
+                                changed = true;
+                                sent = true;
+                                break;
+                            }
+                            Err(err) => last_err = Some(err),
                         }
                     }
-                    None => {
-                        self.flow_problem = Some(format!(
-                            "{}: 배터리가 떨어져 가는데 충전소가 없습니다",
-                            c.name
-                        ))
+                    if !sent {
+                        self.flow_problem = Some(last_err.unwrap_or_else(|| {
+                            format!(
+                                "{}: 배터리가 떨어져 가는데 충전소까지 이어진 AMR 경로가 없습니다",
+                                c.name
+                            )
+                        }));
                     }
                 }
             }
@@ -675,6 +768,7 @@ impl Cell {
         // a flow, it stays: it was put there.)
         if self.flow_on {
             let waits: Vec<(u64, u64)> = self.blocked.iter().map(|(a, s)| (*a, *s)).collect();
+            let mut claimed_stops: HashSet<u64> = HashSet::new();
             for (a, s) in waits {
                 let Some(&b) = self.holds.get(&s) else {
                     continue;
@@ -691,16 +785,46 @@ impl Cell {
                         })
                         .collect()
                 });
-                let aside = self
-                    .lanes
-                    .get(&s)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|n| !self.holds.contains_key(n))
-                    .min_by_key(|n| ahead.contains(n));
-                if let Some(n) = aside {
-                    if self.send(doc, b, n).is_ok() {
+                // Walk from `s` along stops held by idle AMRs so a queue of
+                // idle AMRs on a lane or one-way ring advances its frontmost
+                // idle AMR into the nearest free stop.
+                let mut queue = std::collections::VecDeque::from([(s, b)]);
+                let mut visited = HashSet::from([s]);
+                let mut move_pair: Option<(u64, u64)> = None;
+                while let Some((cur_stop, cur_amr)) = queue.pop_front() {
+                    let neighbors: Vec<u64> = self
+                        .lanes
+                        .get(&cur_stop)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    if let Some(free_stop) = neighbors
+                        .iter()
+                        .copied()
+                        .filter(|n| !self.holds.contains_key(n) && !claimed_stops.contains(n))
+                        .min_by_key(|n| ahead.contains(n))
+                    {
+                        move_pair = Some((cur_amr, free_stop));
+                        break;
+                    }
+                    let mut next_idle: Vec<(u64, u64)> = neighbors
+                        .into_iter()
+                        .filter(|n| !visited.contains(n))
+                        .filter_map(|n| {
+                            let holder = *self.holds.get(&n)?;
+                            (holder != a && self.idle_amr(holder)).then_some((n, holder))
+                        })
+                        .collect();
+                    next_idle.sort_by_key(|(n, _)| ahead.contains(n));
+                    for (n, holder) in next_idle {
+                        visited.insert(n);
+                        queue.push_back((n, holder));
+                    }
+                }
+                if let Some((idle_who, free_stop)) = move_pair {
+                    if self.send(doc, idle_who, free_stop).is_ok() {
+                        claimed_stops.insert(free_stop);
                         changed = true;
                     }
                 }

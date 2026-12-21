@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,8 +33,16 @@ const HEAD_LIMIT: u64 = 16 * 1024;
 /// stream, and the page loads beside them.
 const MAX_CONNECTIONS: usize = 64;
 
+/// The most connections non-loopback LAN devices may hold together, leaving
+/// headroom for this machine's operator UI and local CLI/MCP calls.
+const MAX_LAN_CONNECTIONS: usize = 48;
+
 /// The most of those one machine may hold: a few tabs and their page loads.
 const MAX_PER_PEER: usize = 16;
+
+/// Bounded per-viewer SSE backlog; a tab stalled past this disconnects and
+/// resyncs cleanly via `EventSource` reconnect + `/scene.bin`.
+const VIEWER_QUEUE_LIMIT: usize = 256;
 
 /// How long a request, headers and body, may take to arrive.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -42,8 +50,9 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// How long a write may wait on a peer that is not reading.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a robot request may wait for its answer.
-const ROBOT_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a robot request may wait for its answer (matching `kynex mcp` and
+/// accommodating heavy synchronous ops like `wizard`, `auto_teach`, `demo`).
+const ROBOT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most bytes a robot request may carry.
 const ROBOT_LIMIT: usize = 64 * 1024;
@@ -52,8 +61,47 @@ const ROBOT_LIMIT: usize = 64 * 1024;
 /// plus tool results).
 const AI_PROXY_LIMIT: usize = 4 << 20;
 
+/// Maximum upstream AI response size accepted by `/api/v1/ai/proxy`.
+const AI_PROXY_RESPONSE_LIMIT: usize = 16 << 20;
+
 /// The most bytes a model imported may have.
 pub const IMPORT_LIMIT: usize = 256 << 20;
+
+/// Floor drawing size cap (`8 MB`), enforced before buffering upload bytes.
+const FLOOR_IMPORT_LIMIT: usize = 8 << 20;
+
+/// Maximum concurrent `/import` uploads buffered in memory at once.
+const MAX_CONCURRENT_IMPORTS: usize = 2;
+
+static ACTIVE_IMPORTS: AtomicUsize = AtomicUsize::new(0);
+
+struct ImportPermit;
+
+impl ImportPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut n = ACTIVE_IMPORTS.load(Ordering::Acquire);
+        loop {
+            if n >= MAX_CONCURRENT_IMPORTS {
+                return None;
+            }
+            match ACTIVE_IMPORTS.compare_exchange_weak(
+                n,
+                n + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(cur) => n = cur,
+            }
+        }
+    }
+}
+
+impl Drop for ImportPermit {
+    fn drop(&mut self) {
+        ACTIVE_IMPORTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// How long a model's import may take to answer: a large STEP file is read
 /// for a while.
@@ -123,8 +171,11 @@ struct Hub {
     view: ViewState,
     has_scene: bool,
     status: String,
-    /// Each viewer's stream, and whether it is this computer's.
-    viewers: Vec<(Sender<Arc<str>>, bool)>,
+    /// Each viewer's bounded stream, and whether it is this computer's.
+    viewers: Vec<(SyncSender<Arc<str>>, bool)>,
+    /// Optional loopback access token (used on Android where `127.0.0.1` is
+    /// shared across installed apps).
+    local_key: Option<String>,
     /// What another computer on the network must show to be let in (the
     /// access code of a viewer shared for tablets): none, none is.
     lan_key: Option<String>,
@@ -157,7 +208,7 @@ impl Hub {
     fn broadcast(&mut self, event: &str, data: &str) {
         let message: Arc<str> = frame(event, data).into();
         self.viewers
-            .retain(|(v, _)| v.send(message.clone()).is_ok());
+            .retain(|(v, _)| v.try_send(message.clone()).is_ok());
     }
 
     /// `told` to each viewer, as it is for that viewer.
@@ -165,8 +216,8 @@ impl Hub {
         let local: Arc<str> = frame(event, &told.local).into();
         let remote: Option<Arc<str>> = told.remote.as_deref().map(|r| frame(event, r).into());
         self.viewers.retain(|(v, here)| match (here, &remote) {
-            (true, _) => v.send(local.clone()).is_ok(),
-            (false, Some(r)) => v.send(r.clone()).is_ok(),
+            (true, _) => v.try_send(local.clone()).is_ok(),
+            (false, Some(r)) => v.try_send(r.clone()).is_ok(),
             (false, None) => true,
         });
     }
@@ -187,6 +238,14 @@ impl Server {
     pub fn start(bind: &str) -> io::Result<Self> {
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
+        let local_key = if cfg!(test) {
+            None
+        } else {
+            std::env::var("KYNEX_LOCAL_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         let hub = Arc::new(Mutex::new(Hub {
             view: ViewState::new(),
             has_scene: false,
@@ -195,6 +254,7 @@ impl Server {
             }
             .to_json(),
             viewers: Vec::new(),
+            local_key,
             lan_key: None,
             bench: None,
             robot: None,
@@ -385,6 +445,7 @@ impl Read for Deadline {
 #[derive(Default)]
 struct Gate {
     total: usize,
+    lan: usize,
     by_peer: HashMap<IpAddr, usize>,
 }
 
@@ -394,13 +455,18 @@ impl Gate {
         let mine = g.by_peer.get(&peer).copied().unwrap_or(0);
         // This machine's own tabs all come from the loopback address: a
         // person with a few viewers open, each loading its page over several
-        // connections, is not a peer hogging the server. The total still
-        // holds for them.
+        // connections, is not a peer hogging the server. LAN peers share a
+        // lower ceiling so they can never lock out loopback.
         let shared = !peer.is_loopback();
-        if g.total >= MAX_CONNECTIONS || (shared && mine >= MAX_PER_PEER) {
+        if g.total >= MAX_CONNECTIONS
+            || (shared && (g.lan >= MAX_LAN_CONNECTIONS || mine >= MAX_PER_PEER))
+        {
             return false;
         }
         g.total += 1;
+        if shared {
+            g.lan += 1;
+        }
         *g.by_peer.entry(peer).or_default() += 1;
         true
     }
@@ -408,6 +474,9 @@ impl Gate {
     fn leave(gate: &Mutex<Gate>, peer: IpAddr) {
         let mut g = gate.lock().expect("connection gate");
         g.total = g.total.saturating_sub(1);
+        if !peer.is_loopback() {
+            g.lan = g.lan.saturating_sub(1);
+        }
         if let Some(n) = g.by_peer.get_mut(&peer) {
             *n -= 1;
             if *n == 0 {
@@ -440,6 +509,15 @@ fn percent_decode(v: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn cookie_header(set_cookie: Option<&str>) -> String {
+    match set_cookie {
+        Some(key) => format!(
+            "Set-Cookie: {COOKIE}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict\r\n"
+        ),
+        None => String::new(),
+    }
 }
 
 fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
@@ -519,7 +597,13 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
     let (set_cookie, admitted_with) = {
         let hub = hub.lock().expect("viewer hub");
         let admitted_with = hub.lan_key.clone();
-        let set_cookie = match admit(local, hub.lan_key.as_deref(), &cookie, given.as_deref()) {
+        let set_cookie = match admit(
+            local,
+            hub.local_key.as_deref(),
+            hub.lan_key.as_deref(),
+            &cookie,
+            given.as_deref(),
+        ) {
             Admit::No => {
                 drop(hub);
                 return respond(
@@ -591,8 +675,8 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             None => respond(
                 &mut out,
                 "503 Service Unavailable",
-                "text/plain",
-                b"no answer",
+                "application/json",
+                br#"{"ok":false,"error":"timeout"}"#,
             ),
         };
     }
@@ -609,7 +693,13 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
                 b"octet-stream only",
             );
         }
-        if length == 0 || length > IMPORT_LIMIT {
+        let import_as = query_value(query, "as").unwrap_or_default();
+        let max_bytes = if import_as == "floor" {
+            FLOOR_IMPORT_LIMIT
+        } else {
+            IMPORT_LIMIT
+        };
+        if length == 0 || length > max_bytes {
             return respond(
                 &mut out,
                 "413 Payload Too Large",
@@ -617,6 +707,14 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
                 b"0 or too large",
             );
         }
+        let Some(_permit) = ImportPermit::try_acquire() else {
+            return respond(
+                &mut out,
+                "429 Too Many Requests",
+                "application/json",
+                r#"{"ok":false,"error":"이미 다른 모델을 가져오는 중입니다"}"#.as_bytes(),
+            );
+        };
         let Some(robot) = hub.lock().expect("viewer hub").robot.clone() else {
             return respond(&mut out, "404 Not Found", "text/plain", b"no robots here");
         };
@@ -640,7 +738,7 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             "unit": query("unit").and_then(|u| u.parse::<f64>().ok()),
             "keep": query("keep").as_deref() == Some("1"),
             // What the file is for: a model, or the site's drawing.
-            "as": query("as").unwrap_or_default(),
+            "as": import_as,
         });
         let (tx, rx) = mpsc::channel();
         let asked = robot.send(RobotRequest {
@@ -657,8 +755,8 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             None => respond(
                 &mut out,
                 "503 Service Unavailable",
-                "text/plain",
-                b"no answer",
+                "application/json",
+                br#"{"ok":false,"error":"timeout"}"#,
             ),
         };
     }
@@ -706,20 +804,33 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             b"GET only",
         );
     }
+    let extra_cookie = cookie_header(set_cookie.as_deref());
     if path == "/scene.bin" {
         // Made under the lock, written after it, as the stream's opening is.
         let bin = {
             let mut hub = hub.lock().expect("viewer hub");
             if !hub.has_scene {
                 drop(hub);
-                return respond(&mut out, "404 Not Found", "text/plain", b"no scene yet");
+                return respond_with(
+                    &mut out,
+                    "404 Not Found",
+                    "text/plain",
+                    &extra_cookie,
+                    b"no scene yet",
+                );
             }
             if hub.bin.is_none() {
                 hub.bin = Some(Arc::new(hub.view.scene_bin()));
             }
             hub.bin.clone().unwrap()
         };
-        return respond(&mut out, "200 OK", "application/octet-stream", &bin);
+        return respond_with(
+            &mut out,
+            "200 OK",
+            "application/octet-stream",
+            &extra_cookie,
+            &bin,
+        );
     }
     if path == "/api/v1/health" {
         let body = {
@@ -729,13 +840,19 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             json!({
                 "ok": true,
                 "api": "v1",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": assets::VERSION,
                 "has_scene": hub.has_scene,
                 "status": status,
             })
             .to_string()
         };
-        return respond(&mut out, "200 OK", "application/json", body.as_bytes());
+        return respond_with(
+            &mut out,
+            "200 OK",
+            "application/json",
+            &extra_cookie,
+            body.as_bytes(),
+        );
     }
     if path == "/api/v1/state" {
         let body = {
@@ -764,7 +881,13 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             })
             .to_string()
         };
-        return respond(&mut out, "200 OK", "application/json", body.as_bytes());
+        return respond_with(
+            &mut out,
+            "200 OK",
+            "application/json",
+            &extra_cookie,
+            body.as_bytes(),
+        );
     }
     if let Some(channel) = path.strip_prefix("/api/v1/state/") {
         let raw = {
@@ -778,33 +901,34 @@ fn serve(stream: TcpStream, hub: &Mutex<Hub>) -> io::Result<()> {
             })
         };
         return match raw {
-            Some(body) => respond(&mut out, "200 OK", "application/json", body.as_bytes()),
-            None => respond(
+            Some(body) => respond_with(
+                &mut out,
+                "200 OK",
+                "application/json",
+                &extra_cookie,
+                body.as_bytes(),
+            ),
+            None => respond_with(
                 &mut out,
                 "404 Not Found",
                 "application/json",
+                &extra_cookie,
                 br#"{"ok":false,"error":"unknown state channel"}"#,
             ),
         };
     }
     if path == "/events" {
-        return stream_events(out, hub, local, admitted_with);
+        return stream_events(out, hub, local, admitted_with, &extra_cookie);
     }
     match assets::get(path) {
-        Some((mime, body)) => match set_cookie {
-            // A year: the tablet's bookmark of the plain address works on.
-            Some(key) => respond_with(
-                &mut out,
-                "200 OK",
-                mime,
-                &format!(
-                    "Set-Cookie: {COOKIE}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict\r\n"
-                ),
-                body,
-            ),
-            None => respond(&mut out, "200 OK", mime, body),
-        },
-        None => respond(&mut out, "404 Not Found", "text/plain", b"not found"),
+        Some((mime, body)) => respond_with(&mut out, "200 OK", mime, &extra_cookie, body),
+        None => respond_with(
+            &mut out,
+            "404 Not Found",
+            "text/plain",
+            &extra_cookie,
+            b"not found",
+        ),
     }
 }
 
@@ -829,22 +953,34 @@ enum Admit {
     Remember(String),
 }
 
-/// This computer always; another only while the viewer is shared
-/// (`lan_key`), with the access code in its cookie or in the address.
-fn admit(local: bool, lan_key: Option<&str>, cookie: &str, given: Option<&str>) -> Admit {
-    if local {
-        return Admit::Yes;
-    }
-    let Some(key) = lan_key else {
-        return Admit::No;
+/// This computer always (unless `local_key` isolates loopback on Android);
+/// another only while the viewer is shared (`lan_key`), with the access code
+/// in its cookie or in the address.
+fn admit(
+    local: bool,
+    local_key: Option<&str>,
+    lan_key: Option<&str>,
+    cookie: &str,
+    given: Option<&str>,
+) -> Admit {
+    let required = if local {
+        match local_key {
+            Some(key) => key,
+            None => return Admit::Yes,
+        }
+    } else {
+        match lan_key {
+            Some(key) => key,
+            None => return Admit::No,
+        }
     };
-    if given.is_some_and(|g| same(g, key)) {
-        return Admit::Remember(key.to_string());
+    if given.is_some_and(|g| same(g, required)) {
+        return Admit::Remember(required.to_string());
     }
     let kept = cookie
         .split(';')
         .filter_map(|c| c.trim().split_once('='))
-        .any(|(name, value)| name == COOKIE && same(value, key));
+        .any(|(name, value)| name == COOKIE && same(value, required));
     if kept {
         Admit::Yes
     } else {
@@ -875,15 +1011,32 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 /// `localhost` is turned away, and numbers — which no outside page can
 /// claim — are let in, which keeps `--lan` working by IP.
 fn host_allowed(host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        // [v6]:port
-        return rest
-            .split(']')
-            .next()
-            .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok());
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match tail {
+            "" => true,
+            _ => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p > 0),
+        };
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) => {
+            if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+            name
+        }
+        None => host,
     };
     name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok()
 }
@@ -1011,25 +1164,132 @@ impl Drop for TempFile {
 
 fn write_temp_body(bytes: &[u8]) -> io::Result<TempFile> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("kynex-ai-proxy-{}-{seq}.json", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let pid = std::process::id();
+    for attempt in 0..8u64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "kynex-ai-proxy-{pid}-{seq}-{nonce:08x}-{attempt}.tmp"
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.flush()?;
+                return Ok(TempFile(path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    let mut file = opts.open(&path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    Ok(TempFile(path))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create unique temp file",
+    ))
 }
 
-/// Forwards an AI API POST request through the system's `curl` (so OS proxy
-/// settings and certificates apply and API keys travel over stdin via `-K -`,
-/// never on the command line or on disk).
+fn extract_retry_after(raw_headers: &str) -> String {
+    for line in raw_headers.lines().rev() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("retry-after") {
+                let val = v.trim();
+                if !val.is_empty() && val.len() <= 64 && !has_ctrl(val) {
+                    return format!("Retry-After: {val}\r\n");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn split_helper_spec(spec: &str) -> (&str, Option<&str>) {
+    // `127.0.0.1:port` or `127.0.0.1:port:token`
+    let mut parts = spec.splitn(3, ':');
+    let Some(host) = parts.next() else {
+        return (spec, None);
+    };
+    let Some(port) = parts.next() else {
+        return (spec, None);
+    };
+    let addr_len = host.len() + 1 + port.len();
+    match parts.next() {
+        Some(tok) if !tok.is_empty() => (&spec[..addr_len], Some(tok)),
+        _ => (spec, None),
+    }
+}
+
+fn proxy_via_helper(spec: &str, req: &AiProxyRequest) -> Result<(u16, String, Vec<u8>), String> {
+    let (addr, token) = split_helper_spec(spec);
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("helper connect: {e}"))?;
+    let timeout = Some(Duration::from_secs(185));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut headers_obj = serde_json::Map::new();
+    for (k, v) in &req.headers {
+        headers_obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    let payload = json!({
+        "url": req.url,
+        "headers": headers_obj,
+        "body": req.body,
+    })
+    .to_string();
+    let head = match token {
+        Some(tok) => format!("AUTH {tok} POST_AI {}\n", payload.len()),
+        None => format!("POST_AI {}\n", payload.len()),
+    };
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(payload.as_bytes()))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("helper send: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("helper read: {e}"))?;
+    let status_line = status_line.trim_end_matches(['\r', '\n']);
+    if let Some(err) = status_line.strip_prefix("ERR ") {
+        return Err(err.to_string());
+    }
+    let Some(rest) = status_line.strip_prefix("HTTP ") else {
+        return Err("invalid helper response".into());
+    };
+    let mut parts = rest.splitn(2, ' ');
+    let code: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .filter(|&c| (100..=599).contains(&c))
+        .ok_or_else(|| "invalid helper HTTP status".to_string())?;
+    let retry_extra = parts
+        .next()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 64 && !has_ctrl(v))
+        .map(|v| format!("Retry-After: {v}\r\n"))
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    reader
+        .take((AI_PROXY_RESPONSE_LIMIT + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("helper body: {e}"))?;
+    if out.len() > AI_PROXY_RESPONSE_LIMIT {
+        return Err("upstream response too large".into());
+    }
+    Ok((code, retry_extra, out))
+}
+
+/// Forwards an AI API POST request through the Android loopback helper (when
+/// present) or the system's `curl` (so OS proxy settings and certificates
+/// apply and API keys travel over stdin via `-K -`, never on the command line
+/// or on disk).
 fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
     let req = match parse_ai_proxy_request(raw) {
         Ok(r) => r,
@@ -1038,6 +1298,21 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
             return respond(out, "400 Bad Request", "application/json", body.as_bytes());
         }
     };
+    if let Ok(helper) = std::env::var("KYNEX_HTTP_HELPER") {
+        let helper = helper.trim();
+        if !helper.is_empty() {
+            return match proxy_via_helper(helper, &req) {
+                Ok((code, extra, upstream_body)) => {
+                    let status = http_status_line(code);
+                    respond_with(out, &status, "application/json", &extra, &upstream_body)
+                }
+                Err(msg) => {
+                    let body = json!({"error": {"message": msg}}).to_string();
+                    respond(out, "502 Bad Gateway", "application/json", body.as_bytes())
+                }
+            };
+        }
+    }
     let tmp = match write_temp_body(req.body.as_bytes()) {
         Ok(t) => t,
         Err(e) => {
@@ -1050,6 +1325,7 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
             );
         }
     };
+    let hdr_tmp = write_temp_body(&[]).ok();
     let mut cfg = format!("url = \"{}\"\n", escape_curl_config(&req.url));
     for (name, val) in &req.headers {
         cfg.push_str(&format!(
@@ -1058,6 +1334,9 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
             escape_curl_config(val)
         ));
     }
+    let mut data_arg = std::ffi::OsString::from("@");
+    data_arg.push(tmp.0.as_os_str());
+    let max_size = AI_PROXY_RESPONSE_LIMIT.to_string();
     let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     cmd.args([
         "-sS",
@@ -1069,17 +1348,22 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
         "20",
         "--max-time",
         "180",
+        "--max-filesize",
+        &max_size,
         "-X",
         "POST",
         "-K",
         "-",
         "--data-binary",
     ])
-    .arg(format!("@{}", tmp.0.display()))
-    .args(["-w", "\n%{http_code}"])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .arg(data_arg);
+    if let Some(ref h) = hdr_tmp {
+        cmd.arg("-D").arg(&h.0);
+    }
+    cmd.args(["-w", "\n%{http_code}"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1096,25 +1380,41 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg.as_bytes());
     }
-    let result = match child.wait_with_output() {
-        Ok(o) => o,
+    let mut stdout = Vec::new();
+    if let Some(out_pipe) = child.stdout.take() {
+        let _ = out_pipe
+            .take((AI_PROXY_RESPONSE_LIMIT + 64) as u64)
+            .read_to_end(&mut stdout);
+    }
+    let mut stderr = Vec::new();
+    if let Some(err_pipe) = child.stderr.take() {
+        let _ = err_pipe.take(8192).read_to_end(&mut stderr);
+    }
+    let status_res = child.wait();
+    drop(tmp);
+    let extra_headers = hdr_tmp
+        .as_ref()
+        .and_then(|h| std::fs::read_to_string(&h.0).ok())
+        .map(|s| extract_retry_after(&s))
+        .unwrap_or_default();
+    drop(hdr_tmp);
+    match status_res {
+        Ok(st) if st.success() => {}
+        Ok(_) => {
+            let err = String::from_utf8_lossy(&stderr).trim().to_string();
+            let msg = if err.is_empty() {
+                "upstream request failed".to_string()
+            } else {
+                err
+            };
+            let body = json!({"error": {"message": msg}}).to_string();
+            return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
+        }
         Err(e) => {
             let body = json!({"error": {"message": format!("proxy failed: {e}")}}).to_string();
             return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
         }
-    };
-    drop(tmp);
-    if !result.status.success() {
-        let err = String::from_utf8_lossy(&result.stderr).trim().to_string();
-        let msg = if err.is_empty() {
-            "upstream request failed".to_string()
-        } else {
-            err
-        };
-        let body = json!({"error": {"message": msg}}).to_string();
-        return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
     }
-    let stdout = result.stdout;
     let Some(split) = stdout.iter().rposition(|&b| b == b'\n') else {
         let body = json!({"error": {"message": "invalid proxy response"}}).to_string();
         return respond(out, "502 Bad Gateway", "application/json", body.as_bytes());
@@ -1129,7 +1429,13 @@ fn handle_ai_proxy(out: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
     };
     let upstream_body = &stdout[..split];
     let status = http_status_line(code);
-    respond(out, &status, "application/json", upstream_body)
+    respond_with(
+        out,
+        &status,
+        "application/json",
+        &extra_headers,
+        upstream_body,
+    )
 }
 
 fn stream_events(
@@ -1137,6 +1443,7 @@ fn stream_events(
     hub: &Mutex<Hub>,
     local: bool,
     admitted_with: Option<String>,
+    extra_cookie: &str,
 ) -> io::Result<()> {
     out.set_read_timeout(None)?;
     out.set_nodelay(true)?;
@@ -1144,7 +1451,8 @@ fn stream_events(
     // joining the other under the same lock means no edit falls between the
     // two; the writing happens after it is let go, so a viewer that reads
     // slowly — or not at all — holds up only its own thread, never the hub.
-    let (tx, rx): (Sender<Arc<str>>, Receiver<Arc<str>>) = mpsc::channel();
+    let (tx, rx): (SyncSender<Arc<str>>, Receiver<Arc<str>>) =
+        mpsc::sync_channel(VIEWER_QUEUE_LIMIT);
     let opening = {
         let mut hub = hub.lock().expect("viewer hub");
         // The code changed, or sharing stopped, since this was let in.
@@ -1152,9 +1460,9 @@ fn stream_events(
             drop(hub);
             return respond(&mut out, "403 Forbidden", "text/plain", b"not shared");
         }
-        let mut opening = String::from(
+        let mut opening = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
-             Connection: keep-alive\r\n\r\n",
+             {extra_cookie}Connection: keep-alive\r\n\r\n",
         );
         opening.push_str(&frame(
             "hello",
@@ -1416,6 +1724,10 @@ mod tests {
         assert!(host_allowed(Some("127.0.0.1:8090")));
         assert!(host_allowed(Some("192.168.0.12:8090")));
         assert!(host_allowed(Some("[::1]:8090")));
+        assert!(host_allowed(Some("[::1]")));
+        assert!(!host_allowed(Some("[::1")));
+        assert!(!host_allowed(Some("[::1].evil.example")));
+        assert!(!host_allowed(Some("localhost:evil")));
         assert!(!host_allowed(Some("localhost.evil.example")));
         assert!(!host_allowed(Some("evil.example:8090")));
         assert!(!host_allowed(Some("[not-an-ip]:1")));
@@ -1486,21 +1798,36 @@ mod tests {
     /// This computer always; another only while shared, with the code.
     #[test]
     fn other_computers_need_the_access_code() {
-        assert_eq!(admit(true, None, "", None), Admit::Yes);
-        assert_eq!(admit(false, None, "", Some("abc")), Admit::No);
-        assert_eq!(admit(false, Some("abc"), "", None), Admit::No);
-        assert_eq!(admit(false, Some("abc"), "", Some("abd")), Admit::No);
+        assert_eq!(admit(true, None, None, "", None), Admit::Yes);
+        assert_eq!(admit(true, Some("loc"), None, "", None), Admit::No);
         assert_eq!(
-            admit(false, Some("abc"), "", Some("abc")),
+            admit(true, Some("loc"), None, "", Some("loc")),
+            Admit::Remember("loc".into())
+        );
+        assert_eq!(
+            admit(true, Some("loc"), None, "kynex_key=loc", None),
+            Admit::Yes
+        );
+        assert_eq!(admit(false, None, None, "", Some("abc")), Admit::No);
+        assert_eq!(admit(false, None, Some("abc"), "", None), Admit::No);
+        assert_eq!(admit(false, None, Some("abc"), "", Some("abd")), Admit::No);
+        assert_eq!(
+            admit(false, None, Some("abc"), "", Some("abc")),
             Admit::Remember("abc".into())
         );
         assert_eq!(
-            admit(false, Some("abc"), "a=1; kynex_key=abc", None),
+            admit(false, None, Some("abc"), "a=1; kynex_key=abc", None),
             Admit::Yes
         );
-        assert_eq!(admit(false, Some("abc"), "kynex_key=ab", None), Admit::No);
+        assert_eq!(
+            admit(false, None, Some("abc"), "kynex_key=ab", None),
+            Admit::No
+        );
         // A code no longer shared: the old one kept is not enough.
-        assert_eq!(admit(false, Some("new"), "kynex_key=abc", None), Admit::No);
+        assert_eq!(
+            admit(false, None, Some("new"), "kynex_key=abc", None),
+            Admit::No
+        );
     }
 
     /// A second listener serves the same viewer.
@@ -1535,7 +1862,7 @@ mod tests {
             let (conn, _) = listener.accept().unwrap();
             let hub = server.hub.clone();
             let admitted = admitted.map(str::to_string);
-            thread::spawn(move || stream_events(conn, &hub, false, admitted));
+            thread::spawn(move || stream_events(conn, &hub, false, admitted, ""));
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             while let Ok(n) = client.read(&mut buf) {

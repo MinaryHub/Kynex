@@ -140,7 +140,16 @@ impl Link {
     /// Connects to the controller at `host` (a name or an address, a port
     /// after a colon if not RTDE's own), and starts its outputs.
     pub fn open(host: &str) -> Result<Self, String> {
-        let address = if host.contains(':') {
+        let host = host.trim();
+        let address = if host.starts_with('[') {
+            if host.contains("]:") {
+                host.to_string()
+            } else {
+                format!("{host}:{PORT}")
+            }
+        } else if host.bytes().filter(|&b| b == b':').count() > 1 {
+            format!("[{host}]:{PORT}")
+        } else if host.contains(':') {
             host.to_string()
         } else {
             format!("{host}:{PORT}")
@@ -193,6 +202,7 @@ impl Link {
     /// Stops the outputs, politely.
     pub fn close(mut self) {
         let _ = send(&mut self.stream, PAUSE, &[]);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -201,6 +211,7 @@ struct Shared {
     last: Option<State>,
     error: Option<String>,
     at: Option<Instant>,
+    stream: Option<TcpStream>,
 }
 
 /// A controller followed on a thread of its own: connected, read as it
@@ -221,6 +232,12 @@ impl Follow {
             while !st.load(Ordering::Relaxed) {
                 match Link::open(&h) {
                     Ok(mut link) => {
+                        s.lock().unwrap().stream = link.stream.try_clone().ok();
+                        if st.load(Ordering::Relaxed) {
+                            s.lock().unwrap().stream = None;
+                            link.close();
+                            break;
+                        }
                         while !st.load(Ordering::Relaxed) {
                             match link.next() {
                                 Ok(state) => {
@@ -235,6 +252,7 @@ impl Follow {
                                 }
                             }
                         }
+                        s.lock().unwrap().stream = None;
                         link.close();
                     }
                     Err(e) => s.lock().unwrap().error = Some(e),
@@ -275,10 +293,15 @@ impl Follow {
 }
 
 impl Drop for Follow {
-    /// Told to stop, the thread ends by itself within a read's time: the
-    /// view does not wait on a network.
+    /// Told to stop, the socket is shut down so the worker thread ends
+    /// immediately without waiting on network timeouts.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.shared.lock() {
+            if let Some(stream) = s.stream.take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
         drop(self.thread.take());
     }
 }

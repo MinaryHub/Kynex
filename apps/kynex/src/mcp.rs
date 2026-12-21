@@ -33,6 +33,7 @@ const BLOCKED_OPS: &[&str] = &[
     "share",
     "update",
     "project",
+    "open_url",
 ];
 
 const MCP_INSTRUCTIONS: &str = "\
@@ -266,18 +267,88 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Whether `uid` belongs to the placed item rooted at `root`: exact match for
+/// session/non-library objects (`root < library::EQUIPMENT`), or within the
+/// item's `[root, root + library::PER_ITEM)` block for library equipment.
+fn uid_under_item_root(uid: u64, root: u64) -> bool {
+    uid == root
+        || (root >= crate::library::EQUIPMENT
+            && uid >= root
+            && uid < root.saturating_add(crate::library::PER_ITEM))
+}
+
+fn touches_plc_step(step: &Value) -> bool {
+    matches!(
+        step.get("type").and_then(Value::as_str),
+        Some("signal_set" | "signal_wait")
+    ) || step
+        .get("cond")
+        .and_then(|c| c.get("kind"))
+        .and_then(Value::as_str)
+        == Some("plc")
+}
+
+fn unsafe_op_reason(op: &str, req: &Value) -> Option<&'static str> {
+    if BLOCKED_OPS.contains(&op) {
+        return Some("sensitive op is blocked unless --allow-unsafe is enabled");
+    }
+    if op == "steps_paste" {
+        return Some("steps_paste may inject PLC signal steps and is blocked unless --allow-unsafe is enabled");
+    }
+    if op == "scenario" && req.get("action").and_then(Value::as_str) == Some("load") {
+        return Some("scenario load may activate PLC-linked programs and is blocked unless --allow-unsafe is enabled");
+    }
+    if matches!(op, "add" | "edit") && req.get("step").is_some_and(touches_plc_step) {
+        return Some("PLC signal program steps are blocked unless --allow-unsafe is enabled");
+    }
+    None
+}
+
 /// MCP JSON-RPC 2.0 protocol server backed by a KYNEX HTTP [`Client`].
+#[derive(Clone)]
 struct McpServer {
     client: Client,
     allow_unsafe: bool,
 }
 
 impl McpServer {
-    /// Handles one JSON-RPC 2.0 message. Returns `None` for notifications.
+    /// Handles one JSON-RPC 2.0 message (or batch array). Returns `None` for notifications.
     fn handle(&self, msg: &Value) -> Option<Value> {
-        // JSON-RPC notifications have no id.
-        let id = msg.get("id")?.clone();
+        if let Some(batch) = msg.as_array() {
+            if batch.is_empty() {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty batch",
+                ));
+            }
+            let replies: Vec<Value> = batch.iter().filter_map(|m| self.handle_one(m)).collect();
+            return if replies.is_empty() {
+                None
+            } else {
+                Some(Value::Array(replies))
+            };
+        }
+        self.handle_one(msg)
+    }
+
+    fn handle_one(&self, msg: &Value) -> Option<Value> {
+        if !msg.is_object() {
+            return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+        }
         let method = msg.get("method").and_then(Value::as_str);
+        // JSON-RPC notifications have a method and no id.
+        let Some(id) = msg.get("id").cloned() else {
+            return if method.is_some() {
+                None
+            } else {
+                Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: missing method",
+                ))
+            };
+        };
         let Some(method) = method else {
             return Some(rpc_error(id, -32600, "Invalid Request: missing method"));
         };
@@ -372,6 +443,14 @@ impl McpServer {
         match uri {
             "kynex://health" => self.client.get_json("/api/v1/health"),
             "kynex://state" => self.client.get_json("/api/v1/state"),
+            "kynex://state/timeline" => Ok(self
+                .client
+                .get_json("/api/v1/state/timeline")
+                .unwrap_or(Value::Null)),
+            "kynex://state/contacts" => Ok(self
+                .client
+                .get_json("/api/v1/state/contacts")
+                .unwrap_or_else(|_| json!([]))),
             _ => {
                 let channel = uri
                     .strip_prefix("kynex://state/")
@@ -388,6 +467,21 @@ impl McpServer {
         }
     }
 
+    fn ensure_plc_not_live_for_mutation(&self) -> Result<(), String> {
+        if self.allow_unsafe {
+            return Ok(());
+        }
+        if let Ok(plc) = self.client.get_json("/api/v1/state/plc") {
+            if plc.get("on").and_then(Value::as_bool) == Some(true) {
+                return Err(
+                    "live PLC link is active; mutating ops are blocked unless `kynex mcp --allow-unsafe` is enabled"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn call_tool(&self, name: &str, a: &Value) -> Result<Value, String> {
         match name {
             "kynex_health" => self.client.get_json("/api/v1/health"),
@@ -396,6 +490,7 @@ impl McpServer {
                 self.tool_list_templates(a.get("group_contains").and_then(Value::as_str))
             }
             "place_equipment" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let template = req_str(a, "template")?;
                 let x = req_f64(a, "x")?;
                 let y = req_f64(a, "y")?;
@@ -416,22 +511,35 @@ impl McpServer {
                 if r.get("ok") != Some(&Value::Bool(true)) {
                     return Ok(r);
                 }
+                let mut assigned_name = r.get("name").cloned().unwrap_or(Value::Null);
+                let mut rename_error: Option<Value> = None;
                 if let Some(custom_name) = a.get("name").and_then(Value::as_str) {
                     if !custom_name.is_empty() {
-                        let _ = self.client.post_op(&json!({
+                        let ren = self.client.post_op(&json!({
                             "op": "rename",
                             "item": r["item"],
                             "name": custom_name
                         }))?;
+                        if ren.get("ok") == Some(&Value::Bool(true)) {
+                            assigned_name = Value::String(custom_name.to_string());
+                        } else {
+                            rename_error = ren.get("error").cloned();
+                        }
                     }
                 }
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "item": r["item"],
-                    "name": a.get("name").cloned().unwrap_or(Value::Null)
-                }))
+                    "root": r["root"],
+                    "name": assigned_name
+                });
+                if let Some(err) = rename_error {
+                    out["rename_error"] = err;
+                }
+                Ok(out)
             }
             "move_equipment" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let item_ref = req_str(a, "item")?;
                 let item = self.find_item(item_ref)?;
                 let cur_at = item["at"].as_array();
@@ -464,6 +572,7 @@ impl McpServer {
                 }))
             }
             "set_equipment_params" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let item_ref = req_str(a, "item")?;
                 let item = self.find_item(item_ref)?;
                 let params = obj_arg(a.get("params"))?;
@@ -474,6 +583,7 @@ impl McpServer {
                 }))
             }
             "remove_equipment" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let item_ref = req_str(a, "item")?;
                 let item = self.find_item(item_ref)?;
                 self.client.post_op(&json!({
@@ -482,6 +592,7 @@ impl McpServer {
                 }))
             }
             "set_flow_role" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let comp_ref = req_str(a, "component")?;
                 let kind = req_str(a, "kind")?;
                 let props = obj_arg(a.get("props"))?;
@@ -494,6 +605,7 @@ impl McpServer {
                 }))
             }
             "link_flow" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let from_ref = req_str(a, "from")?;
                 let to_arr = a
                     .get("to")
@@ -501,7 +613,8 @@ impl McpServer {
                     .ok_or("missing required array 'to'")?;
                 let mode = a.get("mode").and_then(Value::as_str).unwrap_or("set");
                 let cell = self.client.get_json("/api/v1/state/cell")?;
-                let from = find_component_in(&cell, from_ref)?;
+                let lib = self.client.get_json("/api/v1/state/library").ok();
+                let from = find_component_in(&cell, lib.as_ref(), from_ref)?;
                 let from_obj = from["object"]
                     .as_str()
                     .ok_or("source component has no object id")?;
@@ -519,7 +632,7 @@ impl McpServer {
                     let t_name = target
                         .as_str()
                         .ok_or("each entry in 'to' must be a component name or object id")?;
-                    let c = find_component_in(&cell, t_name)?;
+                    let c = find_component_in(&cell, lib.as_ref(), t_name)?;
                     let obj = c["object"]
                         .as_str()
                         .ok_or("target component has no object id")?
@@ -535,15 +648,17 @@ impl McpServer {
                 }))
             }
             "set_rework_route" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let station_ref = req_str(a, "station")?;
                 let cell = self.client.get_json("/api/v1/state/cell")?;
-                let station = find_component_in(&cell, station_ref)?;
+                let lib = self.client.get_json("/api/v1/state/library").ok();
+                let station = find_component_in(&cell, lib.as_ref(), station_ref)?;
                 let station_obj = station["object"]
                     .as_str()
                     .ok_or("station has no object id")?;
                 let target_obj = match a.get("target").and_then(Value::as_str) {
                     Some(t) if !t.trim().is_empty() => {
-                        let target = find_component_in(&cell, t)?;
+                        let target = find_component_in(&cell, lib.as_ref(), t)?;
                         Some(
                             target["object"]
                                 .as_str()
@@ -560,6 +675,7 @@ impl McpServer {
                 }))
             }
             "run_flow" => {
+                self.ensure_plc_not_live_for_mutation()?;
                 let action = req_str(a, "action")?;
                 let op = match action {
                     "reset" => json!({ "op": "reset_run" }),
@@ -588,7 +704,10 @@ impl McpServer {
                 Ok(json!({ "ok": true, "contacts": contacts }))
             }
             "get_timeline" => {
-                let timeline = self.client.get_json("/api/v1/state/timeline")?;
+                let timeline = self
+                    .client
+                    .get_json("/api/v1/state/timeline")
+                    .unwrap_or(Value::Null);
                 Ok(json!({ "ok": true, "timeline": timeline }))
             }
             "compare_scenarios" => {
@@ -617,6 +736,16 @@ impl McpServer {
                     if started.get("ok") == Some(&Value::Bool(false)) {
                         return Ok(started);
                     }
+                    let deadline = std::time::Instant::now() + HTTP_TIMEOUT;
+                    loop {
+                        let scenarios = self.client.get_json("/api/v1/state/scenarios")?;
+                        if scenarios.get("comparing").and_then(Value::as_bool) != Some(true)
+                            || std::time::Instant::now() >= deadline
+                        {
+                            return Ok(json!({ "ok": true, "scenarios": scenarios }));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
                 let scenarios = self.client.get_json("/api/v1/state/scenarios")?;
                 Ok(json!({ "ok": true, "scenarios": scenarios }))
@@ -627,10 +756,13 @@ impl McpServer {
                     .get("op")
                     .and_then(Value::as_str)
                     .ok_or("request object must include string field 'op'")?;
-                if !self.allow_unsafe && BLOCKED_OPS.contains(&op) {
-                    return Err(format!(
-                        "op {op:?} is blocked by default for safety (start `kynex mcp --allow-unsafe` to enable)"
-                    ));
+                if !self.allow_unsafe {
+                    if let Some(why) = unsafe_op_reason(op, &req) {
+                        return Err(format!(
+                            "op {op:?} blocked: {why} (start `kynex mcp --allow-unsafe` to enable)"
+                        ));
+                    }
+                    self.ensure_plc_not_live_for_mutation()?;
                 }
                 self.client.post_op(&req)
             }
@@ -652,8 +784,17 @@ impl McpServer {
 
         const LIMIT: usize = 150;
         let all_items = lib["items"].as_array().cloned().unwrap_or_default();
+        let parent_item_name = |obj_str: &str| -> Option<String> {
+            let uid: u64 = obj_str.parse().ok()?;
+            all_items.iter().find_map(|item| {
+                let root: u64 = item["root"].as_str()?.parse().ok()?;
+                uid_under_item_root(uid, root)
+                    .then(|| item["name"].as_str().unwrap_or("").to_string())
+            })
+        };
+
         let filtered_items: Vec<Value> = all_items
-            .into_iter()
+            .iter()
             .filter(|i| keep(i["name"].as_str().unwrap_or("")))
             .map(|i| {
                 let yaw_deg = i["yaw"]
@@ -666,32 +807,96 @@ impl McpServer {
                     "object": i["root"],
                     "at": i["at"],
                     "yaw_deg": yaw_deg,
+                    "locked": i["locked"].as_bool().unwrap_or(false),
                     "params": i["params"]
                 })
             })
             .collect();
         let total_items = filtered_items.len();
 
+        let f = &cell["flow"];
+        let stations = f["stations"].as_array().cloned().unwrap_or_default();
+        let station_stats = |obj_str: &str| -> Option<&Value> {
+            stations
+                .iter()
+                .find(|s| s["object"].as_str() == Some(obj_str))
+        };
+        let bottleneck = stations
+            .iter()
+            .filter(|s| s["busy"].as_f64().unwrap_or(0.0) > 0.0)
+            .max_by(|a, b| {
+                a["busy"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&b["busy"].as_f64().unwrap_or(0.0))
+            })
+            .map(|s| {
+                let obj = s["object"].as_str().unwrap_or("");
+                let item_name = parent_item_name(obj);
+                json!({
+                    "object": s["object"],
+                    "name": item_name.as_deref().or_else(|| s["name"].as_str()).unwrap_or(""),
+                    "busy": s["busy"],
+                    "blocked": s["blocked"],
+                    "oee": s["oee"]
+                })
+            })
+            .unwrap_or(Value::Null);
+
         let all_comps = cell["components"].as_array().cloned().unwrap_or_default();
         let filtered_comps: Vec<Value> = all_comps
             .into_iter()
-            .filter(|c| keep(c["name"].as_str().unwrap_or("")))
+            .filter(|c| {
+                let raw_name = c["name"].as_str().unwrap_or("");
+                let obj = c["object"].as_str().unwrap_or("");
+                let p_name = parent_item_name(obj).unwrap_or_default();
+                keep(raw_name) || (!p_name.is_empty() && keep(&p_name))
+            })
             .map(|c| {
+                let obj = c["object"].as_str().unwrap_or("");
+                let p_name = parent_item_name(obj);
+                let raw_name = c["name"].as_str().unwrap_or("");
+                let display_name = match p_name.as_deref() {
+                    Some(pn)
+                        if !pn.is_empty()
+                            && (raw_name.is_empty()
+                                || matches!(
+                                    raw_name,
+                                    "belt" | "chain" | "pallet" | "machine" | "stop"
+                                )) =>
+                    {
+                        pn
+                    }
+                    _ => raw_name,
+                };
+                let st = station_stats(obj);
+                let oee = st
+                    .and_then(|s| s.get("oee"))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| c["flow"].get("oee"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let busy = st
+                    .and_then(|s| s.get("busy"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 json!({
                     "object": c["object"],
-                    "name": c["name"],
+                    "name": display_name,
+                    "raw_name": c["name"],
+                    "item_name": p_name,
                     "kind": c["kind"],
                     "props": c["props"],
                     "next": c["flow"]["next"],
                     "rework": c["flow"]["rework"],
                     "made": c["flow"]["made"],
-                    "oee": c["flow"]["oee"]
+                    "busy": busy,
+                    "oee": oee
                 })
             })
             .collect();
         let total_comps = filtered_comps.len();
 
-        let f = &cell["flow"];
         let paused = pose["clock"]["paused"].as_bool().unwrap_or(false);
         let flow_on = f["on"].as_bool().unwrap_or(false);
         Ok(json!({
@@ -709,7 +914,8 @@ impl McpServer {
                 "wip": f["wip"],
                 "lead_mean_s": f["lead_mean"],
                 "products": f["products"],
-                "bottleneck": f["bottleneck"]
+                "problem": f["problem"],
+                "bottleneck": bottleneck
             },
             "contacts_count": contacts.as_array().map_or(0, Vec::len),
             "items_total": total_items,
@@ -753,41 +959,24 @@ impl McpServer {
 
     fn find_item(&self, query: &str) -> Result<Value, String> {
         let lib = self.client.get_json("/api/v1/state/library")?;
-        let items = lib["items"]
-            .as_array()
-            .ok_or("no library items available")?;
-        let q = query.trim();
-        let q_num = q.parse::<u64>().ok();
-        items
-            .iter()
-            .find(|i| {
-                q_num.is_some_and(|n| i["id"].as_u64() == Some(n))
-                    || i["name"].as_str().is_some_and(|n| n == q)
-                    || i["root"].as_str().is_some_and(|r| r == q)
-            })
-            .or_else(|| {
-                let ql = q.to_ascii_lowercase();
-                items.iter().find(|i| {
-                    i["name"]
-                        .as_str()
-                        .is_some_and(|n| n.to_ascii_lowercase() == ql)
-                })
-            })
-            .cloned()
-            .ok_or_else(|| format!("equipment item not found: {query:?}"))
+        find_item_in(&lib, query)
     }
 
     fn resolve_component_or_item_object(&self, query: &str) -> Result<String, String> {
-        if let Ok(cell) = self.client.get_json("/api/v1/state/cell") {
-            if let Ok(c) = find_component_in(&cell, query) {
+        let cell = self.client.get_json("/api/v1/state/cell").ok();
+        let lib = self.client.get_json("/api/v1/state/library").ok();
+        if let Some(ref c_val) = cell {
+            if let Ok(c) = find_component_in(c_val, lib.as_ref(), query) {
                 if let Some(obj) = c["object"].as_str() {
                     return Ok(obj.to_string());
                 }
             }
         }
-        if let Ok(item) = self.find_item(query) {
-            if let Some(root) = item["root"].as_str() {
-                return Ok(root.to_string());
+        if let Some(ref l_val) = lib {
+            if let Ok(item) = find_item_in(l_val, query) {
+                if let Some(root) = item["root"].as_str() {
+                    return Ok(root.to_string());
+                }
             }
         }
         if query.trim().parse::<u64>().is_ok() {
@@ -797,28 +986,69 @@ impl McpServer {
     }
 }
 
-fn find_component_in(cell: &Value, query: &str) -> Result<Value, String> {
-    let comps = cell["components"]
+fn find_item_in(lib: &Value, query: &str) -> Result<Value, String> {
+    let items = lib["items"]
         .as_array()
-        .ok_or("no cell components available")?;
+        .ok_or("no library items available")?;
     let q = query.trim();
-    comps
+    let q_num = q.parse::<u64>().ok();
+    items
         .iter()
-        .find(|c| {
-            c["object"].as_str() == Some(q)
-                || c["name"].as_str() == Some(q)
-                || c["host"].as_str() == Some(q)
+        .find(|i| {
+            q_num.is_some_and(|n| i["id"].as_u64() == Some(n))
+                || i["name"].as_str() == Some(q)
+                || i["root"].as_str() == Some(q)
         })
         .or_else(|| {
             let ql = q.to_ascii_lowercase();
-            comps.iter().find(|c| {
-                c["name"]
+            items.iter().find(|i| {
+                i["name"]
                     .as_str()
                     .is_some_and(|n| n.to_ascii_lowercase() == ql)
             })
         })
         .cloned()
-        .ok_or_else(|| format!("flow component not found: {query:?}"))
+        .ok_or_else(|| format!("equipment item not found: {query:?}"))
+}
+
+fn find_component_in(cell: &Value, lib: Option<&Value>, query: &str) -> Result<Value, String> {
+    let comps = cell["components"]
+        .as_array()
+        .ok_or("no cell components available")?;
+    let q = query.trim();
+    if let Some(found) = comps.iter().find(|c| {
+        c["object"].as_str() == Some(q)
+            || c["name"].as_str() == Some(q)
+            || c["host"].as_str() == Some(q)
+    }) {
+        return Ok(found.clone());
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(found) = comps.iter().find(|c| {
+        c["name"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase() == ql)
+    }) {
+        return Ok(found.clone());
+    }
+    // Fall back to resolving by parent library item (`uid_under_item_root`),
+    // which locates child-roled components such as a conveyor's `"belt"`, a station's
+    // `"pallet"`, or a machine's `"machine"` body by the equipment's display name.
+    if let Some(lib) = lib {
+        if let Ok(item) = find_item_in(lib, q) {
+            if let Some(root) = item["root"].as_str().and_then(|r| r.parse::<u64>().ok()) {
+                if let Some(sub) = comps.iter().find(|c| {
+                    c["object"]
+                        .as_str()
+                        .and_then(|o| o.parse::<u64>().ok())
+                        .is_some_and(|u| uid_under_item_root(u, root))
+                }) {
+                    return Ok(sub.clone());
+                }
+            }
+        }
+    }
+    Err(format!("flow component not found: {query:?}"))
 }
 
 fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1129,16 +1359,124 @@ fn serve_stdio<R: BufRead, W: Write>(
     }
 }
 
+fn mcp_host_allowed(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| p > 0);
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) => {
+            if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+            name
+        }
+        None => host,
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+fn mcp_origin_allowed(origin: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
+        // Non-browser MCP clients (Claude Desktop, Cursor, curl) omit Origin.
+        return true;
+    };
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    mcp_host_allowed(Some(authority))
+}
+
+fn read_chunked_stream<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunked body",
+            ));
+        }
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if size == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len().saturating_add(size) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked payload exceeds limit",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+    Ok(out)
+}
+
 /// Runs a minimal Streamable HTTP MCP endpoint (`POST /mcp`) on `addr`.
 fn serve_http(server: &McpServer, addr: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MAX_MCP_CONNS: usize = 16;
     let listener =
         TcpListener::bind(addr).map_err(|e| format!("cannot bind MCP HTTP on {addr}: {e}"))?;
     eprintln!(
         "KYNEX MCP HTTP: http://{}/mcp",
         listener.local_addr().map_err(|e| e.to_string())?
     );
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        let _ = handle_http_conn(server, stream);
+        let mut n = active.load(Ordering::Acquire);
+        let acquired = loop {
+            if n >= MAX_MCP_CONNS {
+                break false;
+            }
+            match active.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break true,
+                Err(cur) => n = cur,
+            }
+        };
+        if !acquired {
+            drop(stream);
+            continue;
+        }
+        let srv = server.clone();
+        let active_done = active.clone();
+        if std::thread::Builder::new()
+            .name("kynex-mcp-http".into())
+            .spawn(move || {
+                let _ = handle_http_conn(&srv, stream);
+                active_done.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     Ok(())
 }
@@ -1148,40 +1486,112 @@ fn handle_http_conn(server: &McpServer, mut stream: TcpStream) -> io::Result<()>
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
+    let mut length = 0usize;
+    let mut chunked = false;
+    let mut json_content = false;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut head_done = false;
+    {
+        let mut head = (&mut reader).take(16 * 1024);
+        if head.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        if request_line.ends_with('\n') {
+            loop {
+                let mut h = String::new();
+                let n = head.read_line(&mut h)?;
+                if n == 0 {
+                    break;
+                }
+                if h == "\r\n" || h == "\n" {
+                    head_done = true;
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k.eq_ignore_ascii_case("content-length") {
+                        length = v.parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                        chunked = v.to_ascii_lowercase().contains("chunked");
+                    } else if k.eq_ignore_ascii_case("content-type") {
+                        json_content = v.to_ascii_lowercase().starts_with("application/json");
+                    } else if k.eq_ignore_ascii_case("host") {
+                        host = Some(v.to_string());
+                    } else if k.eq_ignore_ascii_case("origin") {
+                        origin = Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !head_done {
+        return write_http(
+            &mut stream,
+            "431 Request Header Fields Too Large",
+            b"{\"error\":\"headers too large\"}",
+        );
+    }
+    if !mcp_host_allowed(host.as_deref()) || !mcp_origin_allowed(origin.as_deref()) {
+        return write_http(
+            &mut stream,
+            "403 Forbidden",
+            b"{\"error\":\"forbidden host or origin\"}",
+        );
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-    let mut length = 0usize;
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse().unwrap_or(0);
-            }
-        }
+    if path != "/mcp" {
+        return write_http(&mut stream, "404 Not Found", b"{\"error\":\"not found\"}");
     }
-    if method != "POST" || path != "/mcp" {
-        return write_http(
+    if method != "POST" {
+        return write_http_with(
             &mut stream,
-            "404 Not Found",
+            "405 Method Not Allowed",
+            "Allow: POST\r\n",
             b"{\"error\":\"POST /mcp only\"}",
         );
     }
-    if length > 2 * 1024 * 1024 {
+    if !json_content {
         return write_http(
             &mut stream,
-            "413 Payload Too Large",
-            b"{\"error\":\"too large\"}",
+            "415 Unsupported Media Type",
+            b"{\"error\":\"Content-Type must be application/json\"}",
         );
     }
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body)?;
+    const MAX_MCP_REQ: usize = 2 * 1024 * 1024;
+    let body = if chunked {
+        match read_chunked_stream(&mut reader, MAX_MCP_REQ) {
+            Ok(b) => b,
+            Err(_) => {
+                return write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    b"{\"error\":\"invalid chunked request\"}",
+                )
+            }
+        }
+    } else {
+        if length > MAX_MCP_REQ {
+            return write_http(
+                &mut stream,
+                "413 Payload Too Large",
+                b"{\"error\":\"too large\"}",
+            );
+        }
+        let mut b = Vec::with_capacity(length.min(65536));
+        (&mut reader).take(length as u64).read_to_end(&mut b)?;
+        if b.len() != length {
+            return write_http(
+                &mut stream,
+                "400 Bad Request",
+                b"{\"error\":\"incomplete body\"}",
+            );
+        }
+        b
+    };
     let reply = match serde_json::from_slice::<Value>(&body) {
         Ok(msg) => server.handle(&msg),
         Err(e) => Some(rpc_error(Value::Null, -32700, &format!("Parse error: {e}"))),
@@ -1196,8 +1606,17 @@ fn handle_http_conn(server: &McpServer, mut stream: TcpStream) -> io::Result<()>
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
+    write_http_with(stream, status, "", body)
+}
+
+fn write_http_with(
+    stream: &mut TcpStream,
+    status: &str,
+    extra: &str,
+    body: &[u8],
+) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1217,13 +1636,24 @@ mod tests {
     fn mock_kynex() -> (ViewServer, String) {
         let view = ViewServer::start("127.0.0.1:0").unwrap();
         let url = format!("http://{}", view.addr());
+        let conv_root: u64 = crate::library::EQUIPMENT + 2 * crate::library::PER_ITEM;
+        let conv_belt: u64 = conv_root + 1;
         view.state(
             "cell",
             &json!({
-                "flow": { "on": true, "sunk": 42, "per_hour": 120.5, "wip": 3 },
+                "flow": {
+                    "on": true,
+                    "sunk": 42,
+                    "per_hour": 120.5,
+                    "wip": 3,
+                    "stations": [
+                        { "object": "20", "name": "Press A", "busy": 0.85, "blocked": 0.05, "oee": 0.81 }
+                    ]
+                },
                 "components": [
                     { "object": "10", "name": "Source 1", "kind": "source", "props": {"feed": 5.0}, "flow": {"next": ["20"], "made": 45} },
-                    { "object": "20", "name": "Press A", "kind": "station", "props": {"cycle": 4.0}, "flow": {"next": ["30"], "rework": null, "made": 42} },
+                    { "object": "20", "name": "Press A", "kind": "station", "props": {"cycle": 4.0}, "flow": {"next": [conv_belt.to_string()], "rework": null, "made": 42} },
+                    { "object": conv_belt.to_string(), "name": "belt", "kind": "conveyor", "props": {"speed": 0.4}, "flow": {"next": ["30"], "made": 42} },
                     { "object": "30", "name": "Sink 1", "kind": "sink", "props": {}, "flow": {"next": [], "made": 42} },
                     { "object": "40", "name": "Rework B", "kind": "station", "props": {"cycle": 6.0}, "flow": {"next": ["30"], "made": 0} }
                 ]
@@ -1238,7 +1668,8 @@ mod tests {
                     { "key": "ur10e", "name": "UR10e", "group": "로봇", "params": [] }
                 ],
                 "items": [
-                    { "id": 1, "name": "Press A", "template": "press", "root": "20", "at": [2.0, 0.0, 0.0], "yaw": 0.0, "params": {} }
+                    { "id": 1, "name": "Press A", "template": "press", "root": "20", "at": [2.0, 0.0, 0.0], "yaw": 0.0, "params": {} },
+                    { "id": 2, "name": "컨베이어 1", "template": "conveyor", "root": conv_root.to_string(), "at": [3.5, 0.0, 0.0], "yaw": 0.0, "params": {} }
                 ]
             })
             .to_string(),
@@ -1264,7 +1695,9 @@ mod tests {
                 let v: Value = serde_json::from_str(&req.body).unwrap_or_default();
                 let op = v["op"].as_str().unwrap_or("");
                 let reply = match op {
-                    "place" => json!({ "ok": true, "item": 99 }),
+                    "place" => {
+                        json!({ "ok": true, "item": 99, "root": "999", "name": "컨베이어 2" })
+                    }
                     "rename" | "flow_rework" | "flow_next" | "flow" | "speed" => {
                         json!({ "ok": true, "echo": v })
                     }
@@ -1295,6 +1728,8 @@ mod tests {
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_rework_route","arguments":{"station":"Press A","target":"Rework B"}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"kynex_op","arguments":{"request":{"op":"plc_link","on":true}}}}),
             json!({"jsonrpc":"2.0","id":9,"method":"unknown/method"}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"link_flow","arguments":{"from":"컨베이어 1","to":["Sink 1"]}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"kynex_op","arguments":{"request":{"op":"add","step":{"type":"signal_set","signal":1,"value":1}}}}}),
         ]
         .iter()
         .map(Value::to_string)
@@ -1310,8 +1745,8 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
 
-        // 10 requests minus 1 notification = 9 responses.
-        assert_eq!(responses.len(), 9, "{responses:?}");
+        // 12 requests minus 1 notification = 11 responses.
+        assert_eq!(responses.len(), 11, "{responses:?}");
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "kynex");
         assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
         assert!(
@@ -1337,8 +1772,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state_payload["flow"]["parts_out"], 42);
+        assert_eq!(state_payload["flow"]["bottleneck"]["name"], "Press A");
         assert_eq!(state_payload["items"].as_array().unwrap().len(), 1);
         assert_eq!(state_payload["components"].as_array().unwrap().len(), 1);
+        assert_eq!(state_payload["components"][0]["oee"], 0.81);
 
         let tpl_payload: Value = serde_json::from_str(
             responses[5]["result"]["content"][0]["text"]
@@ -1369,10 +1806,26 @@ mod tests {
 
         // Unknown JSON-RPC method returns -32601.
         assert_eq!(responses[8]["error"]["code"], -32601);
+
+        // Conveyor parent item name resolves to its child `"belt"` flow object!
+        let conv_payload: Value = serde_json::from_str(
+            responses[9]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conv_payload["ok"], true);
+        assert_eq!(
+            conv_payload["echo"]["object"],
+            (crate::library::EQUIPMENT + 2 * crate::library::PER_ITEM + 1).to_string()
+        );
+
+        // PLC signal step injection blocked when allow_unsafe == false.
+        assert_eq!(responses[10]["result"]["isError"], true);
     }
 
     #[test]
-    fn mcp_streamable_http_endpoint_handles_rpc_and_notifications() {
+    fn mcp_streamable_http_endpoint_handles_rpc_notifications_and_csrf_guards() {
         let (_view, url) = mock_kynex();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mcp_addr = listener.local_addr().unwrap();
@@ -1381,24 +1834,26 @@ mod tests {
             allow_unsafe: false,
         };
         let srv_thread = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..5 {
                 if let Ok((conn, _)) = listener.accept() {
                     let _ = handle_http_conn(&server, conn);
                 }
             }
         });
 
-        let post_mcp = |body: &str| -> String {
+        let raw_req = |req: &str| -> String {
             let mut s = TcpStream::connect(mcp_addr).unwrap();
-            write!(
-                s,
-                "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            s.write_all(req.as_bytes()).unwrap();
             let mut raw = String::new();
             s.read_to_string(&mut raw).unwrap();
             raw
+        };
+
+        let post_mcp = |body: &str| -> String {
+            raw_req(&format!(
+                "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
         };
 
         let resp = post_mcp(
@@ -1412,6 +1867,31 @@ mod tests {
 
         let notif = post_mcp(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         assert!(notif.starts_with("HTTP/1.1 202 Accepted"), "{notif}");
+
+        // GET /mcp returns 405 Method Not Allowed per MCP Streamable HTTP spec.
+        let get_resp = raw_req(&format!("GET /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\n\r\n"));
+        assert!(
+            get_resp.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{get_resp}"
+        );
+
+        // Cross-origin Origin rejected with 403 Forbidden.
+        let csrf_origin = raw_req(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(
+            csrf_origin.starts_with("HTTP/1.1 403 Forbidden"),
+            "{csrf_origin}"
+        );
+
+        // Non-JSON Content-Type rejected with 415 Unsupported Media Type.
+        let csrf_form = raw_req(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(
+            csrf_form.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "{csrf_form}"
+        );
 
         srv_thread.join().unwrap();
     }

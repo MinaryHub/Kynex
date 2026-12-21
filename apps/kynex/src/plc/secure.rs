@@ -149,6 +149,12 @@ impl Peer {
             .map_err(|e| e.to_string())?;
         let key = RsaPublicKey::from_public_key_der(&spki)
             .map_err(|e| format!("OPC UA: 서버 인증서의 키가 RSA가 아닙니다: {e}"))?;
+        if key.size() < 256 {
+            return Err(format!(
+                "OPC UA: 서버 인증서의 RSA 키가 너무 짧습니다 ({}비트, 최소 2048비트 필요)",
+                key.size() * 8
+            ));
+        }
         Ok(Self {
             der: der.to_vec(),
             key,
@@ -166,7 +172,11 @@ impl Peer {
 
     /// RSA-OAEP (SHA-1) of `data`, block by block.
     pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>, String> {
-        let block = self.key_bytes() - 42;
+        let block = self
+            .key_bytes()
+            .checked_sub(42)
+            .filter(|&b| b > 0)
+            .ok_or("OPC UA: 서버 RSA 키 길이가 유효하지 않습니다")?;
         let mut out = Vec::with_capacity(data.len().div_ceil(block) * self.key_bytes());
         let mut rng = rand::thread_rng();
         for chunk in data.chunks(block) {

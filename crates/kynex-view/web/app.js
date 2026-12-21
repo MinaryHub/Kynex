@@ -15,13 +15,14 @@ import { FloorPanel } from '/floor.js';
 import { LibraryPanel } from '/library.js';
 import { TimelinePanel } from '/timeline.js';
 import { openReport } from '/report.js';
-import { showMenu } from '/menu.js';
+import { showMenu, closeMenu, menuOpen } from '/menu.js';
 import { mountHelp } from '/help.js';
 import { ChatPanel } from '/chat.js';
 import { SystemPanel, here } from '/system.js';
 import { TablePanel } from '/table.js';
 import { ConvenienceHub } from '/convenience.js';
 import { tFor, tr, getLang, setLang, translatePage } from './i18n.js';
+import { saveBlob } from './ui.js';
 
 const t = tFor('page');
 
@@ -461,6 +462,19 @@ function refuseWhileRunning() {
   }
   return true;
 }
+// Cancels mutually exclusive 3D viewport pointer modes so only one owns clicks/cursor at a time.
+function cancelCanvasModes(except = null) {
+  endMarquee();
+  cancelLinkDrag();
+  if (except !== 'arm' && libraryPanel?.armed) libraryPanel.arm(null);
+  if (except !== 'linking' && cellPanel?.linking()) cellPanel.stopLinking();
+  if (except !== 'cellPick' && cellPanel?.picking()) cellPanel.stopPicking();
+  if (except !== 'robotPick' && robotPanel?.picking()) robotPanel.stopEdge();
+  if (except !== 'calibrate' && floorPanel?.calibrating()) floorPanel.stopCalibrate();
+  if (except !== 'measure' && view.measure) setToggle('measure', false);
+  if (except !== 'interact' && view.interact) setToggle('interact', false);
+}
+
 // A run begun or ended: keep selection open in read-only mode, hide/restore
 // edit tools and gizmos. Looked at each frame, acted on only when it changes.
 let lockShown = false;
@@ -470,14 +484,11 @@ function showLock() {
   lockShown = on;
   document.body.classList.toggle('run-locked', on);
   if (on) {
-    libraryPanel.arm(null);
-    if (cellPanel.picking()) cellPanel.stopPicking();
-    if (cellPanel.linking()) cellPanel.stopLinking();
-    if (view.interact) setToggle('interact', false);
+    cancelCanvasModes('measure');
     if (group.size) setGroup([]);
     libraryPanel.selectionChanged(null);
   } else {
-    libraryPanel.selectionChanged(view.interact ? null : selected);
+    libraryPanel.selectionChanged(view.interact || floorPanel.calibrating() ? null : selected);
   }
   applyInspectorReadOnly(on);
   if (!tablePanel.modal.hidden) tablePanel.render();
@@ -562,11 +573,18 @@ function glide(now) {
   shadowsDirty = true;
 }
 
+let roleGen = 0;
+
 function removeObject(uid) {
+  roleGen++;
   tracks.delete(uid);
   batch.remove(uid);
   removeGizmo(uid);
   records.delete(uid);
+  if (group.delete(uid)) {
+    libraryPanel.groupChanged();
+    drawTreeWindow();
+  }
   if (selected === uid) select(null);
 }
 
@@ -675,7 +693,14 @@ async function fetchScene(version, noticed) {
 }
 
 function onScene(data) {
+  roleGen++;
   setStale(false);
+  endMarquee();
+  cancelLinkDrag();
+  if (floorPanel?.calibrating()) floorPanel.stopCalibrate();
+  if (cellPanel?.picking()) cellPanel.stopPicking();
+  if (robotPanel?.picking()) robotPanel.stopEdge();
+  if (libraryPanel) libraryPanel.lastPlacedRoot = null;
   for (const uid of [...gizmos.keys()]) removeGizmo(uid);
   if (selected != null) select(null);
   records.clear();
@@ -705,6 +730,7 @@ function onScene(data) {
 function onUpdate(data) {
   // Already in the scene that was fetched, or older than it.
   if (!batch.mesh || data.v <= heldVersion) return;
+  roleGen++;
   heldVersion = data.v;
   told(data.t);
   for (const [id, mesh] of Object.entries(data.meshes)) {
@@ -907,6 +933,7 @@ function connect() {
   source.addEventListener('updater', (e) => systemPanel.setUpdate(JSON.parse(e.data)));
   source.addEventListener('share', (e) => systemPanel.setShare(JSON.parse(e.data)));
   source.addEventListener('cell', (e) => {
+    roleGen++;
     const cell = JSON.parse(e.data);
     cellPanel.setCell(cell);
     timelinePanel.setFlow(cell);
@@ -1061,7 +1088,7 @@ function drawTreeWindow() {
     const folded = !query && collapsed.has(rec.uid);
     const glyph = GLYPH[rec.role === 'joint' ? 'joint' : rec.role === 'link' ? 'link' : rec.kind] || GLYPH.empty;
     const cls = ['node'];
-    if (rec.uid === selected) cls.push('selected');
+    if (rec.uid === selected || group.has(rec.uid)) cls.push('selected');
     if (!rec.visible || rec.role === 'collision') cls.push('hidden-obj');
     if (folded) cls.push('collapsed');
     html.push(
@@ -1069,7 +1096,7 @@ function drawTreeWindow() {
         `<span class="twist" data-twist="${kids ? escapeHtml(rec.uid) : ''}">${kids ? CHEVRON : ''}</span>` +
         glyph +
         `<span class="label">${escapeHtml(tr(rec.name))}</span>` +
-        (rec.role ? `<span class="tag">${rec.role}</span>` : kids && folded ? `<span class="tag">${kids}</span>` : '') +
+        (rec.role ? `<span class="tag">${escapeHtml(rec.role)}</span>` : kids && folded ? `<span class="tag">${kids}</span>` : '') +
         `</li>`,
     );
   }
@@ -1136,6 +1163,7 @@ const robotPanel = new RobotPanel({
   toast,
   escapeHtml,
   previewJoint: (uid, position) => previewJoint(uid, position),
+  onModeStart: (mode) => cancelCanvasModes(mode),
 });
 // The object whose cell role the inspector shows and sets for `uid`: it,
 // if it has a role; else, for equipment chosen whole, the part of it that
@@ -1150,7 +1178,7 @@ function roleObject(uid) {
   try {
     comps = cellPanel.cell.components ?? [];
   } catch {}
-  const key = `${records.size}|${comps.length}`;
+  const key = `${roleGen}|${records.size}|${comps.length}`;
   if (roleOf.uid === uid && roleOf.key === key) return roleOf.object;
   let object = uid;
   // Equipment a piece of the flow stands for: that piece.
@@ -1250,24 +1278,33 @@ function equipmentNear(uid, host) {
 }
 function selectedTargets() {
   const out = [];
-  const add = (u) => u != null && !out.includes(u) && out.push(u);
-  const primary = libraryPanel?.selectedItem()?.root ?? roleObject(selected);
-  add(primary);
-  for (const r of group) add(r);
+  const add = (u) => u != null && records.has(u) && !out.includes(u) && out.push(u);
+  if (group.size > 0) {
+    add(libraryPanel?.selectedItem()?.root ?? roleObject(selected));
+    for (const r of group) add(r);
+  } else if (selected != null && records.has(selected)) {
+    add(roleObject(selected));
+  }
   return out;
 }
 
 function upstreamForAutoLink() {
-  if (selected == null || group.size > 0) return null;
-  const item = libraryPanel.itemOf(selected);
-  const root = item?.root ?? roleObject(selected);
-  if (root == null) return null;
+  if (group.size > 0) return null;
+  let seed = selected;
+  if (seed == null || !records.has(seed)) {
+    const last = libraryPanel?.lastPlacedRoot;
+    if (last != null && records.has(last)) seed = last;
+    else return null;
+  }
+  const item = libraryPanel.itemOf(seed);
+  const root = item?.root ?? roleObject(seed);
+  if (root == null || !records.has(root)) return null;
   if (cellPanel.isRobot(root) || cellPanel.isAmr(root)) return null;
-  const piece = cellPanel.pieceOf([selected, root], root);
+  const piece = cellPanel.pieceOf([seed, root], root);
   if (!piece || piece.structure) return null;
   const kind = piece.c?.kind ?? '';
-  if (['sink', 'amr_stop', 'operator', 'infeed', 'outfeed', 'fence'].includes(kind)) return null;
-  if (['source', 'station', 'buffer', 'conveyor', 'cnc', 'molder'].includes(kind)) return root;
+  if (['sink', 'amr_stop', 'operator', 'infeed', 'outfeed', 'fence', 'cnc', 'molder'].includes(kind)) return null;
+  if (['source', 'station', 'buffer', 'conveyor'].includes(kind)) return root;
   return cellPanel.isProcessingMachine(root) ? root : null;
 }
 
@@ -1281,6 +1318,7 @@ const cellPanel = new CellPanel({
   frame: (uid) => frame(uid),
   nameOf: (uid) => records.get(uid)?.name ?? '',
   itemOf: (uid) => libraryPanel.itemOf(uid),
+  onModeStart: (mode) => cancelCanvasModes(mode),
   // The robots, and the one among `uids` (an object and those above it).
   robots: () => robots.map((r) => ({ root: r.root, name: r.name })),
   robotOf: (uids) => robotOf(uids),
@@ -1295,6 +1333,11 @@ const cellPanel = new CellPanel({
   bounds: (uid) => bounds(uid),
   equipmentNear: (uid, host) => equipmentNear(uid, host),
   remove: (uid) => {
+    const item = libraryPanel.itemOf(uid);
+    if (item && group.size > 1 && group.has(item.root)) {
+      if (!libraryPanel.removeSelected()) toast(t('라이브러리에서 놓은 장비만 지울 수 있습니다'));
+      return;
+    }
     select(uid);
     if (!libraryPanel.removeSelected()) toast(t('라이브러리에서 놓은 장비만 지울 수 있습니다'));
   },
@@ -1346,6 +1389,12 @@ const floorPanel = new FloorPanel({
   scene,
   toast,
   redraw: () => {},
+  refuseWhileRunning: () => refuseWhileRunning(),
+  onModeStart: (mode) => cancelCanvasModes(mode),
+  onCalibrateChange: (on) => {
+    canvas.style.cursor = on ? 'crosshair' : '';
+    libraryPanel.selectionChanged(on || view.interact || running() ? null : selected);
+  },
   frame: (box) => {
     const sphere = box.getBoundingSphere(new THREE.Sphere());
     const fov = (camera.fov * Math.PI) / 180;
@@ -1359,6 +1408,7 @@ const timelinePanel = new TimelinePanel({
   toast,
   toggle: (on) => setToggle('timeline', on),
   select: (uid) => select(uid),
+  refuseWhileRunning: () => refuseWhileRunning(),
 });
 
 // The AI chat on the right: what it reads, the page's own state.
@@ -1385,6 +1435,7 @@ const libraryPanel = new LibraryPanel({
   bounds: (uid) => bounds(uid),
   unhideAll: () => batch.hide([...batch.hidden], false),
   upstreamForAutoLink: () => upstreamForAutoLink(),
+  onModeStart: (mode) => cancelCanvasModes(mode),
   select,
   pick,
   toast,
@@ -1413,13 +1464,26 @@ const convenienceHub = new ConvenienceHub({
   refuseWhileRunning: () => refuseWhileRunning(),
   select,
   frame,
+  frameRoots: (roots) => frameRoots(roots),
   cameraTarget: () => new THREE.Vector3(controls.target.x, controls.target.y, 0),
   actions: () => [
-    { label: t('표준 라인·셀 마법사'), hint: t('직렬·텐딩·AMR·병렬'), keywords: 'wizard line cell 마법사 라인 셀 템플릿', run: () => convenienceHub.openWizard() },
-    { label: t('설비 파라미터 표'), hint: 'CSV', keywords: 'table parameter 표 파라미터 일괄 엑셀', run: () => tablePanel.open() },
-    { label: t('모델 검증'), hint: '⚠', keywords: 'validate check 검증 오류 경고', run: () => openValidation(false) },
+    { label: t('표준 라인·셀 마법사'), hint: t('직렬·텐딩·AMR·병렬'), keywords: 'wizard line cell 마법사 라인 셀 템플릿', run: () => { closeMenu(); convenienceHub.openWizard(); } },
+    { label: t('설비 파라미터 표'), hint: 'CSV', keywords: 'table parameter 표 파라미터 일괄 엑셀', run: () => { closeMenu(); tablePanel.open(); } },
+    { label: t('모델 검증'), hint: '⚠', keywords: 'validate check 검증 오류 경고', run: () => { closeMenu(); openValidation(false); } },
     { label: cellPanel.linking() ? t('연결 모드 끝') : t('연결 모드 시작'), hint: 'Shift+C', keywords: 'link flow 연결 화살표 물류', run: () => (cellPanel.linking() ? cellPanel.stopLinking() : cellPanel.startLinking()) },
-    { label: t('부지 도면 · 2점 거리 맞춤'), hint: t('배치도'), keywords: 'floor plan scale 부지 도면 스케일 거리', run: () => { floorPanel.panel.hidden = false; } },
+    {
+      label: t('부지 도면 · 2점 거리 맞춤'),
+      hint: t('배치도'),
+      keywords: 'floor plan scale 부지 도면 스케일 거리',
+      run: () => {
+        if (refuseWhileRunning()) return;
+        plcPanel.panel.hidden = true;
+        projectPanel.panel.hidden = true;
+        systemPanel.panel.hidden = true;
+        validatePanel.hidden = true;
+        floorPanel.panel.hidden = false;
+      },
+    },
     { label: running() ? t('실행 일시정지 / 재개') : t('시뮬레이션 실행'), hint: 'Space', keywords: 'run play start pause 실행 시작 일시정지', run: () => playPause() },
     { label: t('처음으로 초기화'), hint: 'Home', keywords: 'reset stop 초기화 정지', run: () => resetRun() },
     { label: t('화면 맞춤'), hint: 'F', keywords: 'fit frame zoom 화면 맞춤 전체', run: () => frame() },
@@ -1429,9 +1493,18 @@ const convenienceHub = new ConvenienceHub({
   escapeHtml,
   toast,
 });
-robotPanel.onAutoTeach = (r) => convenienceHub.openAutoTeach(r);
-document.getElementById('open-wizard')?.addEventListener('click', () => convenienceHub.openWizard());
-document.getElementById('cmd-palette-btn')?.addEventListener('click', () => convenienceHub.openPalette());
+robotPanel.onAutoTeach = (r) => {
+  closeMenu();
+  convenienceHub.openAutoTeach(r);
+};
+document.getElementById('open-wizard')?.addEventListener('click', () => {
+  closeMenu();
+  convenienceHub.openWizard();
+});
+document.getElementById('cmd-palette-btn')?.addEventListener('click', () => {
+  closeMenu();
+  convenienceHub.openPalette();
+});
 
 // Each side panel's pages: on the left the scene's tree and the library,
 // on the right the robots and the AI chat.
@@ -1522,6 +1595,7 @@ function setGroup(roots) {
     if (at != null && (was.has(at) || group.has(at))) highlight(uid);
   }
   libraryPanel.groupChanged();
+  drawTreeWindow();
   if (selected != null) cellPanel.showFor(roleObject(selected));
 }
 
@@ -1558,15 +1632,19 @@ function setContacts(list) {
 function select(uid, { frame: andFrame = false, keep = [] } = {}) {
   const was = selected;
   selected = uid != null && records.has(uid) ? uid : null;
+  if (selected != null) {
+    cellPanel.chooseLink(null);
+    if (cellPanel.chosenLane) cellPanel.chooseLane(null);
+  }
   // Anything chosen anew: the group goes, unless it is kept (no multi-select while running).
   setGroup(running() ? [] : keep);
   // The selected part is kept whole and in view: see Batch.updateLevels.
   levelsDirty = true;
   if (was != null) highlight(was);
   if (selected != null) highlight(selected);
-  // The gizmo onto the equipment selected, or away; none while running or in interact mode.
-  libraryPanel.selectionChanged(view.interact || running() ? null : selected);
-  document.querySelectorAll('.node.selected, .joint.selected').forEach((n) => n.classList.remove('selected'));
+  // The gizmo onto the equipment selected, or away; none while running, calibrating, or in interact mode.
+  libraryPanel.selectionChanged(view.interact || running() || floorPanel.calibrating() ? null : selected);
+  document.querySelectorAll('.joint.selected').forEach((n) => n.classList.remove('selected'));
   if (selected != null) {
     revealInTree(selected);
     document.querySelector(`.joint[data-uid="${selected}"]`)?.classList.add('selected');
@@ -1574,6 +1652,7 @@ function select(uid, { frame: andFrame = false, keep = [] } = {}) {
     showInspector(selected);
     if (andFrame) frame(selected);
   } else {
+    drawTreeWindow();
     document.getElementById('inspector').hidden = true;
   }
 }
@@ -1848,6 +1927,15 @@ const linkLine = new THREE.Line(
 linkLine.renderOrder = 10;
 linkLine.visible = false;
 scene.add(linkLine);
+function cancelLinkDrag() {
+  if (!linkDrag) return;
+  linkDrag = null;
+  controls.enabled = true;
+  previewLink(null);
+  canvas.style.cursor = '';
+}
+window.addEventListener('pointercancel', cancelLinkDrag);
+window.addEventListener('blur', cancelLinkDrag);
 const chainOf = (uid) => {
   const uids = [];
   for (let at = uid, n = 0; at != null && n < 64; at = records.get(at)?.parent, n++) uids.push(at);
@@ -1868,9 +1956,19 @@ canvas.addEventListener(
   'pointerdown',
   (e) => {
     if (e.button !== 0) return;
-    // A run on: no link drawn or moved, no split's way chosen; the view
-    // turns as ever.
-    if (running()) return;
+    // A run on, or another canvas picking/placement mode active: no link drawn
+    // or moved, no split's way chosen.
+    if (
+      running() ||
+      view.measure ||
+      view.interact ||
+      cellPanel.picking() ||
+      robotPanel.picking() ||
+      floorPanel.calibrating() ||
+      libraryPanel.armed
+    ) {
+      return;
+    }
     // A dot over a piece that sends parts on: always a link's start.
     const marker = markerAt(e.clientX, e.clientY);
     // A split's or a merge's sign: its menu.
@@ -1894,6 +1992,7 @@ canvas.addEventListener(
     // the pointer is on the selected stop's gizmo arrows/rings.
     if (marker?.stop != null && cellPanel.linking() && !libraryPanel.gizmoAxis()) {
       const at = cellPanel.componentOf(marker.stop)?.stop_at;
+      if (!at) return;
       e.stopImmediatePropagation();
       e.preventDefault();
       down = null;
@@ -1904,10 +2003,12 @@ canvas.addEventListener(
     // A robot's sign: a link from the robot, dragged; pressed, a click.
     if (marker?.robot != null) {
       const top = cellPanel.ctx.robotTop(marker.robot);
+      if (!top) return;
       e.stopImmediatePropagation();
       e.preventDefault();
+      down = null;
       controls.enabled = false;
-      linkDrag = { uids: [marker.robot], x: e.clientX, y: e.clientY, from: new THREE.Vector3(top[0], top[1], top[2]), moved: false };
+      linkDrag = { uids: [marker.robot], robot: marker.robot, x: e.clientX, y: e.clientY, from: new THREE.Vector3(top[0], top[1], top[2]), moved: false };
       return;
     }
     if (marker?.handle) {
@@ -1992,7 +2093,18 @@ canvas.addEventListener('pointerleave', () => {
   if (!linkDrag) cellPanel.showPort(null);
 });
 canvas.addEventListener('pointermove', (e) => {
-  if (e.buttons || linkDrag || view.interact) return;
+  if (
+    e.buttons ||
+    linkDrag ||
+    view.interact ||
+    view.measure ||
+    floorPanel.calibrating() ||
+    libraryPanel.armed ||
+    cellPanel.picking() ||
+    robotPanel.picking()
+  ) {
+    return;
+  }
   const over = markerAt(e.clientX, e.clientY);
   cellPanel.hoverHandle(over?.handle ?? null);
   // Once a frame at most: the scene is cast into at each.
@@ -2044,9 +2156,10 @@ window.addEventListener('pointerup', (e) => {
   }
   // Equipment pressed, not dragged: a click, which the click handler has.
   if (!drag.moved && drag.body) return;
-  // A handle pressed, not dragged: its piece clicked, in either mode.
+  // A robot sign or handle pressed, not dragged: its piece clicked.
   if (!drag.moved) {
-    if (drag.fresh) select(drag.object);
+    if (drag.robot != null) select(drag.robot);
+    else if (drag.fresh) select(drag.object);
     return;
   }
   const onRobot = markerAt(e.clientX, e.clientY)?.robot;
@@ -2188,7 +2301,7 @@ function sceneMenu(x, y) {
     const primary = libraryPanel.selectedItem();
     if (item && primary && primary.root !== item.root) {
       entries ??= [{ title: tr(item.name) }];
-      entries.push({ sep: true }, { label: group.has(item.root) ? t('선택에서 빼기') : t('선택에 추가'), hint: 'Ctrl+클릭', run: () => toggleGroup(item.root) });
+      entries.push({ sep: true }, { label: group.has(item.root) ? t('선택에서 빼기') : t('선택에 추가'), hint: t('Ctrl+클릭'), run: () => toggleGroup(item.root) });
     }
     if (entries) return showMenu(x, y, entries);
   }
@@ -2284,8 +2397,19 @@ document.getElementById('tree').addEventListener('contextmenu', (e) => {
 });
 
 // Shift+drag marquee box selection over the 3D viewport.
+const HALL_SHELL = new Set(['floor_zone', 'factory_wall', 'ceiling_light', 'factory_column', 'pipe_rack', 'overhead_crane']);
 let marquee = null;
 const marqueeEl = document.getElementById('marquee-box');
+function endMarquee() {
+  if (!marquee) return false;
+  const wasActive = marquee.active;
+  marquee = null;
+  marqueeEl.hidden = true;
+  controls.enabled = true;
+  return wasActive;
+}
+window.addEventListener('pointercancel', () => endMarquee());
+window.addEventListener('blur', () => endMarquee());
 canvas.addEventListener(
   'pointerdown',
   (e) => {
@@ -2294,6 +2418,8 @@ canvas.addEventListener(
       !e.shiftKey ||
       running() ||
       cellPanel.linking() ||
+      cellPanel.picking() ||
+      robotPanel.picking() ||
       view.interact ||
       view.measure ||
       floorPanel.calibrating() ||
@@ -2305,13 +2431,19 @@ canvas.addEventListener(
       return;
     }
     const marker = markerAt(e.clientX, e.clientY);
-    if (marker?.handle || marker?.tip || marker?.badge || marker?.robot != null) return;
+    if (marker?.handle || marker?.tip || marker?.badge || marker?.robot != null || marker?.stop != null) return;
+    // Hold OrbitControls still while deciding between Shift+click and Shift+drag marquee.
+    controls.enabled = false;
     marquee = { x0: e.clientX, y0: e.clientY, active: false };
   },
   true,
 );
 window.addEventListener('pointermove', (e) => {
   if (!marquee) return;
+  if (!(e.buttons & 1)) {
+    endMarquee();
+    return;
+  }
   const dx = e.clientX - marquee.x0;
   const dy = e.clientY - marquee.y0;
   if (!marquee.active) {
@@ -2319,7 +2451,6 @@ window.addEventListener('pointermove', (e) => {
     marquee.active = true;
     linkDrag = null;
     down = null;
-    controls.enabled = false;
   }
   const r = host.getBoundingClientRect();
   const x1 = Math.max(r.left, Math.min(r.right, marquee.x0));
@@ -2335,20 +2466,47 @@ window.addEventListener('pointermove', (e) => {
 window.addEventListener('pointerup', (e) => {
   if (!marquee) return;
   const m = marquee;
-  marquee = null;
-  marqueeEl.hidden = true;
+  endMarquee();
   if (!m.active) return;
-  controls.enabled = true;
   const minX = Math.min(m.x0, e.clientX);
   const maxX = Math.max(m.x0, e.clientX);
   const minY = Math.min(m.y0, e.clientY);
   const maxY = Math.max(m.y0, e.clientY);
   const rect = canvas.getBoundingClientRect();
-  const picked = [];
+  const itemRootSet = new Set();
+  const candidates = [];
   for (const item of libraryPanel.library.items ?? []) {
-    if (libraryPanel.hidden.has(item.id)) continue;
-    const box = boxUnder(item.root);
-    if (box.isEmpty()) continue;
+    if (item.locked || libraryPanel.hidden.has(item.id) || HALL_SHELL.has(item.template)) continue;
+    itemRootSet.add(item.root);
+    candidates.push(item);
+  }
+  const boxes = new Map();
+  const partBox = new THREE.Box3();
+  for (const uid of records.keys()) {
+    let root = null;
+    for (let at = uid, n = 0; at != null && n < 64; at = records.get(at)?.parent, n++) {
+      if (itemRootSet.has(at)) {
+        root = at;
+        break;
+      }
+    }
+    if (root == null || !batch.boxOf(uid, partBox)) continue;
+    let b = boxes.get(root);
+    if (!b) {
+      b = new THREE.Box3();
+      boxes.set(root, b);
+    }
+    b.union(partBox);
+  }
+  const picked = [];
+  for (const item of candidates) {
+    let box = boxes.get(item.root);
+    if (!box || box.isEmpty()) {
+      const rec = records.get(item.root);
+      if (!rec) continue;
+      const p = new THREE.Vector3().setFromMatrixPosition(new THREE.Matrix4().fromArray(rec.matrix));
+      box = new THREE.Box3().setFromCenterAndSize(p, new THREE.Vector3(0.3, 0.3, 0.3));
+    }
     const center = box.getCenter(new THREE.Vector3()).project(camera);
     if (center.z > 1) continue;
     const sx = rect.left + ((center.x + 1) * 0.5) * rect.width;
@@ -2516,8 +2674,7 @@ function bounds(uid) {
 }
 
 let flight = null;
-function frame(uid = selected, direction = null, animate = true) {
-  const box = bounds(uid);
+function frameBox(box, direction = null, animate = true) {
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   const radius = Math.max(sphere.radius, 0.05);
   const dir = direction ? VIEWS[direction].clone().normalize() : camera.position.clone().sub(controls.target).normalize();
@@ -2531,6 +2688,19 @@ function frame(uid = selected, direction = null, animate = true) {
     flight = { from: { target: controls.target.clone(), position: camera.position.clone() }, to, t0: performance.now() };
   }
   fitShadows();
+}
+
+function frame(uid = selected, direction = null, animate = true) {
+  frameBox(bounds(uid), direction, animate);
+}
+
+function frameRoots(roots, direction = null) {
+  const box = new THREE.Box3();
+  for (const r of roots ?? []) {
+    if (r != null && records.has(r)) box.union(bounds(r));
+  }
+  if (box.isEmpty()) return frame(null, direction);
+  frameBox(box, direction, true);
 }
 
 function fitShadows() {
@@ -2624,6 +2794,7 @@ function measureAngle(point) {
 function setToggle(name, on) {
   // Parts dragged by hand: not while a run moves them.
   if (name === 'interact' && on && refuseWhileRunning()) return;
+  if (on && (name === 'measure' || name === 'interact')) cancelCanvasModes(name);
   view[name] = on;
   document.querySelector(`[data-toggle="${name}"]`)?.classList.toggle('on', on);
   toolsButton()?.classList.toggle('on', !!(view.measure || view.interact));
@@ -2655,12 +2826,13 @@ function setToggle(name, on) {
   }
   if (name === 'interact') {
     // The parts, not the equipment: its gizmo away meanwhile.
-    libraryPanel.selectionChanged(on ? null : selected);
+    libraryPanel.selectionChanged(on || floorPanel.calibrating() ? null : selected);
     if (!on) canvas.style.cursor = '';
     toast(on ? t('상호작용: 문이나 로봇 관절을 끌어 움직입니다 (I로 끄기)') : t('상호작용을 껐습니다'));
   }
   if (name === 'measure') {
     clearMeasure();
+    canvas.style.cursor = on ? 'crosshair' : '';
     if (on) {
       document.getElementById('measure').hidden = false;
       document.getElementById('measure').textContent = t('첫 번째 점을 누르세요');
@@ -2725,12 +2897,9 @@ function record(button) {
     time.hidden = true;
     recording = null;
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
-    link.download = `kynex-${stamp}.webm`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    toast(t('{file}을(를) 내려받았습니다', { file: link.download }));
+    const filename = `kynex-${stamp}.webm`;
+    saveBlob(new Blob(chunks, { type: 'video/webm' }), filename, 'video/webm');
+    toast(t('{file}을(를) 내려받았습니다', { file: filename }));
   };
   recorder.start(1000);
   recording = { recorder };
@@ -2802,6 +2971,7 @@ function updateValidationBadge() {
   dot.classList.toggle('warn', errors.length === 0 && warnings.length > 0);
 }
 function openValidation(fromRun = false) {
+  closeMenu();
   projectPanel.panel.hidden = true;
   floorPanel.panel.hidden = true;
   plcPanel.panel.hidden = true;
@@ -2847,7 +3017,10 @@ document.querySelector('.toolbar').addEventListener('click', (e) => {
   if (['undo', 'redo', 'link', 'floor'].includes(b.dataset.action) && refuseWhileRunning()) return;
   if (b.dataset.action === 'view-menu') viewMenu(b);
   if (b.dataset.action === 'tools-menu') toolsMenu(b);
-  if (b.dataset.action === 'table') tablePanel.open();
+  if (b.dataset.action === 'table') {
+    closeMenu();
+    tablePanel.open();
+  }
   if (b.dataset.action === 'validate') {
     if (!validatePanel.hidden) validatePanel.hidden = true;
     else openValidation(false);
@@ -2908,6 +3081,10 @@ function setHistory(h) {
 // close when something outside them is clicked (but their own button,
 // which toggles them), or on Esc, before Esc does anything else.
 const toolbarPanels = () => [projectPanel.panel, floorPanel.panel, plcPanel.panel, systemPanel.panel, validatePanel];
+const modalOpen = () => !!document.querySelector('.modal:not([hidden]), .table-modal:not([hidden])');
+const otherModalOpen = () =>
+  [...document.querySelectorAll('.modal:not([hidden]), .table-modal:not([hidden])')].some((m) => !m.classList.contains('conv-modal'));
+const editableTarget = (el) => !!el?.matches?.('input, textarea, select, [contenteditable="true"]') || !!el?.isContentEditable;
 document.addEventListener(
   'pointerdown',
   (e) => {
@@ -2925,12 +3102,23 @@ window.addEventListener(
   'keydown',
   (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      if (otherModalOpen()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
+      closeMenu();
       convenienceHub.openPalette();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && !running()) {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      e.altKey &&
+      !e.shiftKey &&
+      !e.getModifierState?.('AltGraph') &&
+      !running() &&
+      !modalOpen() &&
+      !menuOpen() &&
+      !editableTarget(e.target)
+    ) {
       const k = e.key.toLowerCase();
       if (k === 'c') {
         e.preventDefault();
@@ -2974,9 +3162,8 @@ window.addEventListener(
 );
 
 // A dialog open has the keys; text chosen on the page is copied as text.
-const modalOpen = () => !!document.querySelector('.modal:not([hidden]), .table-modal:not([hidden])');
 window.addEventListener('keydown', (e) => {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.target.matches('input, textarea, select') || modalOpen()) return;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || editableTarget(e.target) || modalOpen() || menuOpen()) return;
   const k = e.key.toLowerCase();
   if (k === 'c' && String(getSelection() ?? '').trim()) return;
   // A run on: no undoing, copying or pasting the scene.
@@ -3125,8 +3312,9 @@ async function stepSpeed(up) {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea, select') || e.ctrlKey || e.metaKey || e.altKey || modalOpen()) return;
+  if (editableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey || modalOpen() || menuOpen()) return;
   const k = e.key.toLowerCase();
+  if (k === ' ' && e.target.closest?.('summary, [role="button"], a[href]')) return;
   // Space on a button pressed last: the key is the view's, not the button's.
   if (k === ' ' && e.target.closest('button')) e.target.blur();
   if (k === ' ') playPause();
@@ -3156,12 +3344,37 @@ window.addEventListener('keydown', (e) => {
   else if (k === '1') frame(selected, 'front');
   else if (k === '3') frame(selected, 'right');
   else if ((k === 'delete' || k === 'backspace') && cellPanel.cutChosenLink()) return e.preventDefault();
-  else if (k === 'delete' && libraryPanel.removeSelected()) return e.preventDefault();
+  else if ((k === 'delete' || k === 'backspace') && libraryPanel.removeSelected()) return e.preventDefault();
   else if (k === 'escape') {
-    libraryPanel.arm(null);
-    if (view.measure) setToggle('measure', false);
-    if (cellPanel.picking()) return cellPanel.stopPicking();
-    if (cellPanel.linking()) return cellPanel.stopLinking();
+    if (endMarquee()) return e.preventDefault();
+    if (linkDrag) {
+      cancelLinkDrag();
+      return e.preventDefault();
+    }
+    if (libraryPanel.armed) {
+      libraryPanel.arm(null);
+      return e.preventDefault();
+    }
+    if (view.measure) {
+      setToggle('measure', false);
+      return e.preventDefault();
+    }
+    if (view.interact) {
+      setToggle('interact', false);
+      return e.preventDefault();
+    }
+    if (robotPanel.picking()) {
+      robotPanel.stopEdge();
+      return e.preventDefault();
+    }
+    if (cellPanel.picking()) {
+      cellPanel.stopPicking();
+      return e.preventDefault();
+    }
+    if (cellPanel.linking()) {
+      cellPanel.stopLinking();
+      return e.preventDefault();
+    }
     select(null);
   }
   else return;

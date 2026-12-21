@@ -96,11 +96,14 @@ fn op_lines(op: &Op, pallets: &[Places]) -> Vec<String> {
                 "kynex_place_{pallet} = (kynex_place_{pallet} + 1) % {n}"
             )]
         }
-        Op::SetVar { name, value, add } => vec![if *add {
-            format!("kv_{name} = kv_{name} + {value}")
-        } else {
-            format!("kv_{name} = {value}")
-        }],
+        Op::SetVar { name, value, add } => {
+            let var = crate::post::var_ident(name);
+            vec![if *add {
+                format!("kv_{var} = kv_{var} + {value}")
+            } else {
+                format!("kv_{var} = {value}")
+            }]
+        }
         Op::If(c) => vec![format!("if ({}):", cond(c))],
         Op::Else => vec!["else:".to_string()],
         Op::While(c) => vec![format!("while ({}):", cond(c))],
@@ -113,7 +116,10 @@ fn cond(c: &Cond) -> String {
     match c {
         Cond::Input { port, on: true } => get_in(*port),
         Cond::Input { port, on: false } => format!("not {}", get_in(*port)),
-        Cond::Var { name, cmp, value } => format!("kv_{name} {cmp} {value}"),
+        Cond::Var { name, cmp, value } => {
+            let var = crate::post::var_ident(name);
+            format!("kv_{var} {cmp} {value}")
+        }
     }
 }
 
@@ -130,6 +136,7 @@ pub fn urscript(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String
     if export.moves.is_empty() {
         return Err("프로그램에 지점이 없습니다".into());
     }
+    crate::post::check_pallets(export)?;
     let any = &export.moves[0].waypoint.positions;
     let base = kin.world_of(any, export.base).ok_or("no base frame")?;
     let flange = kin.world_of(any, export.flange).ok_or("no flange")?;

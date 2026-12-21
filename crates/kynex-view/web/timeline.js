@@ -10,19 +10,13 @@
 import { costCards, csv, csvText, figures, laneTable, oeeTable, reportHtml, seriesCharts, stateChart, summary, sweepChart, throughputChart } from './stats.js';
 import { FIELDS } from './cell.js';
 import { tFor, tr } from './i18n.js';
-import { post } from './ui.js';
+import { post, saveBlob } from './ui.js';
 
 const t = tFor('panels');
 
-// Hands `text` to the browser as a file called `name`.
+// Hands `text` to the browser (or Android export bridge) as a file called `name`.
 function download(name, text, type) {
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([text], { type }));
-  link.download = name;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  saveBlob(text, name, type);
 }
 
 // Today and now, for a file's name: 20261016-1530.
@@ -64,7 +58,7 @@ function clock(s) {
 const mean = (list, key) => (list?.length ? list.reduce((s, x) => s + (x[key] || 0), 0) / list.length : 0);
 
 export class TimelinePanel {
-  // ctx: { escapeHtml, toast, toggle(on) }
+  // ctx: { escapeHtml, toast, toggle(on), refuseWhileRunning?() }
   constructor(ctx) {
     this.ctx = ctx;
     this.box = document.getElementById('timeline');
@@ -106,6 +100,7 @@ export class TimelinePanel {
         if (confirm(t('시나리오 "{name}"를 지울까요? 되돌릴 수 없고, 비교 결과도 함께 지워집니다.', { name }))) this.send({ action: 'remove', index });
       }
       if (b.dataset.sc === 'load') {
+        if (this.ctx.refuseWhileRunning?.()) return;
         this.send({ action: 'load', index }, () => this.ctx.toast(t('시나리오의 장비, 셀 역할, 프로그램을 불러왔습니다')));
       }
     });
@@ -115,9 +110,15 @@ export class TimelinePanel {
     });
     document.getElementById('st-report').addEventListener('click', () => {
       if (!this.data?.lanes?.length) return this.ctx.toast(t('먼저 프로그램을 실행하세요'));
+      const title = t('KYNEX 통계 보고서');
+      const html = reportHtml(this.data, ACTIVITIES, this.ctx.escapeHtml, title, this.flowState);
+      if (window.KynexAndroid?.printHtml) {
+        window.KynexAndroid.printHtml(title, html);
+        return;
+      }
       const win = window.open('', '_blank');
       if (!win) return this.ctx.toast(t('새 창을 열 수 없습니다. 팝업 차단을 확인하세요'));
-      win.document.write(reportHtml(this.data, ACTIVITIES, this.ctx.escapeHtml, t('KYNEX 통계 보고서'), this.flowState));
+      win.document.write(html);
       win.document.close();
     });
     document.getElementById('sc-csv').addEventListener('click', () => this.scenariosCsv());
@@ -154,7 +155,12 @@ export class TimelinePanel {
     // The flow's settings, all of them each time: the calendar, cost and AMR
     // fleet figures.
     for (const id of ['flow-work', 'flow-rest', 'flow-warmup', 'cost-hours', 'cost-years', 'cost-margin', 'amr-load', 'amr-near', 'amr-low', 'amr-dispatch']) {
-      document.getElementById(id)?.addEventListener('change', () => {
+      document.getElementById(id)?.addEventListener('change', (e) => {
+        if (this.ctx.refuseWhileRunning?.()) {
+          e.target.blur();
+          if (this.flowState) this.setFlow({ components: this.components, flow: this.flowState });
+          return;
+        }
         const n = (elId) => Number(document.getElementById(elId)?.value) || 0;
         post({
           op: 'flow_settings',
@@ -429,7 +435,7 @@ export class TimelinePanel {
     const d = this.data;
     const body = document.getElementById('st-body');
     const stats = document.getElementById('tl-stats');
-    if (!d || !d.lanes.length) {
+    if (!d || !d.lanes?.length) {
       stats.textContent = '';
       body.innerHTML = `<p class="muted tl-empty">${t('프로그램을 실행하면 장비별 상태와 생산 추이가 여기에 나옵니다.')}</p>`;
       return;
@@ -457,7 +463,7 @@ export class TimelinePanel {
     const d = this.data;
     const stats = document.getElementById('tl-stats');
     const lanes = document.getElementById('tl-lanes');
-    if (!d || !d.lanes.length) {
+    if (!d || !d.lanes?.length) {
       stats.textContent = '';
       lanes.innerHTML = `<p class="muted tl-empty">${t('프로그램을 실행하면 로봇과 장비가 한 일이 여기에 쌓입니다.')}</p>`;
       return;

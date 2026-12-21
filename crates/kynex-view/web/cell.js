@@ -36,7 +36,7 @@ const JOINS = [
   [1, t('조립'), t('들어오는 경로마다 1개씩 모아 하나로')],
 ];
 // Templates that are the building, not equipment of the flow.
-const STRUCTURE = new Set([
+export const STRUCTURE = new Set([
   'fence', 'guard_rail', 'factory_wall', 'factory_column', 'floor_zone', 'ceiling_light',
   'crane_rail', 'oht_rail', 'roll_door', 'pipe_rack', 'amr_stop', 'overhead_crane',
   // What a robot stands on: a click there means the robot.
@@ -324,6 +324,7 @@ export class CellPanel {
       const pick = e.target.closest('[data-select]')?.dataset.select;
       if (pick != null) return this.ctx.select?.(pick);
       if (e.target.closest('[data-pick]')) {
+        this.ctx.onModeStart?.('cellPick');
         this.pickingFor = this.ctx.selected();
         this.showFor(this.pickingFor);
       }
@@ -958,6 +959,7 @@ export class CellPanel {
   }
 
   startLinking() {
+    this.ctx.onModeStart?.('linking');
     this.link = { from: null };
     this.onLinking?.(true);
     this.drawMarkers();
@@ -1801,7 +1803,11 @@ export class CellPanel {
         kind: this.copiedRole.kind,
         props: this.copiedRole.props,
       },
-      (a) => this.ctx.toast(t('설비 {n}개에 역할·공정 설정을 붙여넣었습니다', { n: a.updated ?? targets.length })),
+      (a) => {
+        const n = a.updated ?? 0;
+        if (n > 0) this.ctx.toast(t('설비 {n}개에 역할·공정 설정을 붙여넣었습니다', { n }));
+        else this.ctx.toast(t('선택한 대상에는 이 역할을 붙여넣을 수 없습니다'));
+      },
     );
     return true;
   }

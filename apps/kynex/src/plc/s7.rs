@@ -166,6 +166,9 @@ impl Client {
     pub fn open(mut stream: TcpStream, rack: u8, slot: u8) -> Result<Self, String> {
         // COTP connection request: our TSAP 01 00, theirs a PG's (01) to
         // the rack and slot; TPDUs of up to 1024 bytes.
+        if rack > 7 || slot > 31 {
+            return Err("S7: 랙(0–7) 또는 슬롯(0–31) 번호가 범위를 벗어났습니다".into());
+        }
         let cr = [
             0x11,
             0xe0,
@@ -184,7 +187,7 @@ impl Client {
             0xc2,
             2,
             1,
-            rack * 0x20 + slot,
+            ((rack & 0x07) << 5) | (slot & 0x1f),
         ];
         send_tpkt(&mut stream, &cr)?;
         let cc = receive_tpkt(&mut stream)?;
@@ -221,8 +224,11 @@ impl Client {
         // COTP data (3 bytes), then S7: 0x32, ack-data 3 has a 12-byte
         // header with an error class and code.
         let s7 = tpdu.get(3..).ok_or("S7: 응답이 짧습니다")?;
-        if s7.first() != Some(&0x32) || s7.len() < 12 {
-            return Err("S7: S7 응답이 아닙니다".into());
+        if s7.first() != Some(&0x32) || s7.get(1) != Some(&0x03) || s7.len() < 12 {
+            return Err("S7: S7 ACK_DATA 응답이 아닙니다".into());
+        }
+        if [s7[4], s7[5]] != self.reference.to_be_bytes() {
+            return Err("S7: 다른 요청의 응답입니다".into());
         }
         let (class, code) = (s7[10], s7[11]);
         if class != 0 || code != 0 {

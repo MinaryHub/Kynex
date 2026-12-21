@@ -171,10 +171,14 @@ pub fn run_with(
     let mut checks = Checks::default();
     // The scene as last shown, while a check of it is still owed.
     let mut owed: Option<Document> = None;
+    let mut owed_scene: Option<(Option<Document>, Changes)> = None;
+    let mut sent = Instant::now();
+    let mut told = Instant::now();
+    let mut tell_owed = false;
     loop {
         let events = link.poll();
         let quiet = events.is_empty();
-        let mut changes: Option<Changes> = None;
+        let mut link_changes: Option<Changes> = None;
         let mut replaced = false;
         for event in events {
             match event {
@@ -183,6 +187,7 @@ pub fn run_with(
                     println!("참가함. 참가자: {}", names(&peers).join(", "));
                 }
                 LinkEvent::PeerJoined(p) => {
+                    peers.retain(|(s, _)| *s != p.site);
                     peers.push((p.site, p.name));
                 }
                 LinkEvent::PeerLeft { site } => peers.retain(|(s, _)| *s != site),
@@ -201,10 +206,10 @@ pub fn run_with(
                 }
                 LinkEvent::SceneReplaced => {
                     replaced = true;
-                    changes = None;
+                    link_changes = None;
                 }
                 LinkEvent::Changed(c) => {
-                    let all = changes.get_or_insert_with(Changes::default);
+                    let all = link_changes.get_or_insert_with(Changes::default);
                     all.changed.extend(c.changed);
                     all.removed.extend(c.removed);
                     all.settings |= c.settings;
@@ -217,9 +222,10 @@ pub fn run_with(
                 peers: names(&peers),
             });
         }
+        let has_link_changes = link_changes.is_some();
         if replaced {
             stage.replaced(link.document());
-        } else if let Some(changes) = &changes {
+        } else if let Some(changes) = &link_changes {
             stage.collider.forget(changes);
             stage.rebase(link.document());
         }
@@ -227,39 +233,60 @@ pub fn run_with(
         // worked out, so they are waited on rather than the link when both
         // are quiet.
         let mut asked: Vec<RobotRequest> = requests.try_iter().collect();
-        if quiet && asked.is_empty() && !replaced && changes.is_none() {
+        if quiet && asked.is_empty() && !replaced && !has_link_changes {
             asked.extend(requests.recv_timeout(Duration::from_millis(3)).ok());
         }
         let asked = system.take(&server, asked);
         let any_asked = !asked.is_empty();
         let touched = stage.answer(link.document(), asked);
+        let has_replies = any_asked || !stage.pending_replies.is_empty();
         // Another project opened: everything shown anew.
         if stage.take_reset() {
             replaced = true;
-            changes = None;
-        } else if touched && !replaced {
-            changes.get_or_insert_with(Changes::default);
+            link_changes = None;
         }
-        if replaced || changes.is_some() {
-            let (posed, more) = stage.shown(link.document());
+        let mut flushed = false;
+        if replaced {
+            owed_scene = None;
+            let (posed, _) = stage.shown(link.document());
             let shown = posed.as_ref().unwrap_or(link.document());
-            if replaced {
-                let model = Model::from_document(shown);
-                server.reset(shown);
-                println!(
-                    "장면을 받았습니다: 물체 {}개, 로봇 {}대",
-                    model.bodies.len(),
-                    model.robots.len()
-                );
-            } else {
-                let mut all = changes.take().unwrap_or_default();
-                all.changed.extend(more.changed);
-                all.removed.extend(more.removed);
-                server.update(shown, Some(&all));
-                changes = Some(all);
-            }
+            let model = Model::from_document(shown);
+            server.reset(shown);
+            println!(
+                "장면을 받았습니다: 물체 {}개, 로봇 {}대",
+                model.bodies.len(),
+                model.robots.len()
+            );
             checks.owe();
             owed = posed;
+            sent = Instant::now();
+            flushed = true;
+        } else if has_link_changes || touched {
+            let (posed, more) = stage.shown(link.document());
+            let acc = owed_scene.get_or_insert_with(|| (None, Changes::default()));
+            acc.0 = posed;
+            if let Some(c) = link_changes.take() {
+                acc.1.changed.extend(c.changed);
+                acc.1.removed.extend(c.removed);
+                acc.1.settings |= c.settings;
+            }
+            acc.1.changed.extend(more.changed);
+            acc.1.removed.extend(more.removed);
+            acc.1.settings |= more.settings;
+        }
+        if owed_scene.is_some()
+            && (has_replies
+                || has_link_changes
+                || !stage.running()
+                || sent.elapsed() >= UPDATE_EVERY)
+        {
+            let (posed, all) = owed_scene.take().unwrap_or_default();
+            let shown = posed.as_ref().unwrap_or(link.document());
+            server.update(shown, Some(&all));
+            checks.owe();
+            owed = posed;
+            sent = Instant::now();
+            flushed = true;
         }
         if checks.due() {
             let shown = owed.take();
@@ -273,9 +300,13 @@ pub fn run_with(
             server.state("contacts", &collide::contacts_json(shown, &contacts));
             checks.done(started.elapsed());
         }
-        if replaced || changes.is_some() || any_asked || stage.ticking() {
+        tell_owed |= replaced || has_link_changes || touched || has_replies || stage.ticking();
+        if tell_owed && (replaced || has_replies || flushed || told.elapsed() >= UPDATE_EVERY) {
             stage.tell(&server, link.document(), replaced);
+            told = Instant::now();
+            tell_owed = false;
         }
+        stage.flush_replies();
     }
 }
 
@@ -312,6 +343,10 @@ struct Stage {
     /// the viewers were last told.
     timeline: Option<Timeline>,
     timeline_told: Option<Instant>,
+    timeline_empty_told: bool,
+    /// Replies queued during `answer()` / `imported()` to be sent immediately
+    /// after `server.update` and `stage.tell` publish fresh state snapshots.
+    pending_replies: Vec<(std::sync::mpsc::Sender<String>, String)>,
     /// The site's drawing under the scene; whether it changed since saved,
     /// and since the viewers were told.
     floor: crate::floor::Floor,
@@ -448,6 +483,8 @@ impl Stage {
             clock: Clock::default(),
             timeline: None,
             timeline_told: None,
+            timeline_empty_told: false,
+            pending_replies: Vec::new(),
             cell_told: None,
             asked: false,
             floor: crate::floor::Floor::of(&saved.floor),
@@ -485,6 +522,12 @@ impl Stage {
             save_error: None,
             _lock: lock,
         })
+    }
+
+    fn flush_replies(&mut self) {
+        for (tx, msg) in self.pending_replies.drain(..) {
+            let _ = tx.send(msg);
+        }
     }
 
     /// Puts the placed equipment into the session's scene `doc` anew: after
@@ -553,9 +596,22 @@ impl Stage {
                 .then(|| reaches_plc(&op, &request.body, self.plc.on()))
                 .flatten()
             {
-                let _ = request
-                    .reply
-                    .send(serde_json::json!({ "ok": false, "error": why }).to_string());
+                self.pending_replies.push((
+                    request.reply,
+                    serde_json::json!({ "ok": false, "error": why }).to_string(),
+                ));
+                continue;
+            }
+            // Refuse structural modeling edits while a flow or robot program run is active.
+            if self.run_on() && blocked_while_running(&op, &request.body) {
+                self.pending_replies.push((
+                    request.reply,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "실행 중에는 편집할 수 없습니다 · 정지(■) 또는 처음으로(Home)를 누르면 다시 됩니다"
+                    })
+                    .to_string(),
+                ));
                 continue;
             }
             // Moving a robot by hand stops its program — that robot's, and
@@ -573,7 +629,8 @@ impl Stage {
             // A run begun — the flow started with nothing running —: the
             // robots' poses kept, to go back to.
             if op == "flow"
-                && !self.running()
+                && !self.run_on()
+                && !self.active()
                 && serde_json::from_str::<Value>(&request.body)
                     .is_ok_and(|v| v["action"] == "start")
             {
@@ -594,6 +651,31 @@ impl Stage {
                 self.plc_changed = true;
                 touched = true;
                 serde_json::json!({ "ok": true }).to_string()
+            } else if op == "open_url" {
+                if !request.local {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "외부 링크 열기는 KYNEX를 실행한 컴퓨터에서만 할 수 있습니다"
+                    })
+                    .to_string()
+                } else {
+                    let req: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+                    let url = req["url"].as_str().map(str::trim).unwrap_or("");
+                    let safe = (url.starts_with("https://") || url.starts_with("http://"))
+                        && url.len() <= 2048
+                        && !url.chars().any(|c| {
+                            c.is_control()
+                                || c.is_whitespace()
+                                || matches!(c, '"' | '<' | '>' | '`' | '|' | '^')
+                        });
+                    if safe {
+                        open_browser(url);
+                        serde_json::json!({ "ok": true }).to_string()
+                    } else {
+                        serde_json::json!({ "ok": false, "error": "유효한 http/https 주소가 아닙니다" })
+                            .to_string()
+                    }
+                }
             } else if op == "undo" || op == "redo" {
                 touched = true;
                 self.history_op(doc, op == "undo")
@@ -630,7 +712,7 @@ impl Stage {
             ) {
                 // The poses to go back to: as they stood before anything
                 // ran — not where a paused run left them.
-                if op == "play" && !self.running() && !self.active() {
+                if op == "play" && !self.run_on() && !self.active() {
                     self.before_run = Some(self.posing.held_now());
                 }
                 let answer = self.run_op(doc, &op, &request.body);
@@ -756,8 +838,8 @@ impl Stage {
             if let Some(before) = before {
                 self.remember(doc, before, &op, &request.body);
             }
-            // A page that gave up waiting has nobody to answer.
-            let _ = request.reply.send(reply);
+            // Queued until `server.update` and `stage.tell` publish fresh state.
+            self.pending_replies.push((request.reply, reply));
         }
         // Models read meanwhile, placed.
         touched |= self.imported(doc);
@@ -1012,6 +1094,12 @@ impl Stage {
     /// Whether a program or the cell is running, paused or not.
     fn active(&self) -> bool {
         self.runners.iter().any(|r| !r.stopped()) || self.cell.is_running()
+    }
+
+    /// Whether a flow simulation or robot program execution is currently on
+    /// (including while paused), locking structural scene edits.
+    fn run_on(&self) -> bool {
+        self.cell.flow_running() || self.runners.iter().any(|r| !r.stopped())
     }
 
     /// Whether anything is to be looked at by the clock: the loop then
@@ -1341,12 +1429,23 @@ impl Stage {
             "load" => index.ok_or("no such scenario".to_string()).map(|i| {
                 let s = self.scenarios[i].clone();
                 let list = |key: &str| s[key].as_array().cloned().unwrap_or_default();
+                let prev_held: Vec<u64> = self.posing.held_now().into_keys().collect();
                 self.runners.clear();
+                self.carrying = Default::default();
+                self.before_run = None;
+                self.clock.paused = false;
+                self.reach_key.clear();
+                self.reach_at = None;
                 self.timeline = None;
+                self.timeline_told = None;
                 self.library.restore_items(&list("library"));
                 self.cell.restore(list("cell"));
                 self.posing.restore(list("programs"));
                 self.replaced(doc);
+                let scene = self.base.as_ref().unwrap_or(doc);
+                for root in prev_held {
+                    crate::pose::mark(scene, root, &mut self.placed);
+                }
             }),
             "remove" => index.ok_or("no such scenario".to_string()).map(|i| {
                 self.scenarios.remove(i);
@@ -1417,7 +1516,7 @@ impl Stage {
                 let (session, scenarios, assets) = (
                     doc.clone(),
                     self.scenarios.clone(),
-                    self.library.assets_saved(),
+                    self.library.all_assets_saved(),
                 );
                 std::thread::spawn(move || {
                     use rayon::prelude::*;
@@ -1485,15 +1584,22 @@ impl Stage {
         pose["following"] = self.following_json();
         server.state("pose", &pose.to_string());
         // At its pace while the run goes on; at once when it has ended, so
-        // the last of it is shown.
-        let ended = self.timeline.as_ref().is_some_and(|t| t.ended());
-        let due = ended
-            || self
-                .timeline_told
-                .is_none_or(|t| t.elapsed() >= TIMELINE_EVERY);
-        if let Some(timeline) = self.timeline.as_ref().filter(|_| due) {
-            server.state("timeline", &timeline.to_json().to_string());
-            self.timeline_told = Some(Instant::now());
+        // the last of it is shown; `"null"` when cleared or before a run.
+        if let Some(timeline) = self.timeline.as_ref() {
+            self.timeline_empty_told = false;
+            let ended = timeline.ended();
+            let due = ended
+                || self
+                    .timeline_told
+                    .is_none_or(|t| t.elapsed() >= TIMELINE_EVERY);
+            if due {
+                server.state("timeline", &timeline.to_json().to_string());
+                self.timeline_told = Some(Instant::now());
+            }
+        } else if !self.timeline_empty_told || replaced {
+            server.state("timeline", "null");
+            self.timeline_told = None;
+            self.timeline_empty_told = true;
         }
         let due = replaced
             || std::mem::take(&mut self.asked)
@@ -1742,8 +1848,12 @@ impl Stage {
         // The scene before, to carry the parts on moved equipment with it,
         // and take those on removed equipment away.
         let before = self.base.clone().unwrap_or_else(|| doc.clone());
-        let (reply, roles) = self.library.handle(body);
-        self.cell.forget(&roles.stale);
+        let (mut reply, roles) = self.library.handle(body);
+        if !roles.stale.is_empty() {
+            self.cell.forget(&roles.stale);
+            self.posing.forget(&roles.stale);
+            self.purge_runtime_links(&roles.stale);
+        }
         for (uid, name, kind) in roles.added {
             self.cell.ensure(uid, name, kind);
         }
@@ -1759,9 +1869,31 @@ impl Stage {
         self.rebase(doc);
         let after = self.base.as_ref().unwrap_or(doc);
         self.cell.carry(&before, after);
-        self.cell.forget(&roles.removed);
-        self.after_library_op(doc, body, &reply);
+        if !roles.removed.is_empty() {
+            self.cell.forget(&roles.removed);
+            self.posing.forget(&roles.removed);
+            self.purge_runtime_links(&roles.removed);
+        }
+        if self.after_library_op(doc, body, &reply) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(&reply) {
+                v["auto_linked"] = Value::Bool(true);
+                reply = v.to_string();
+            }
+        }
         reply
+    }
+
+    fn purge_runtime_links(&mut self, uids: &[u64]) {
+        if uids.is_empty() {
+            return;
+        }
+        let gone: std::collections::HashSet<u64> = uids.iter().copied().collect();
+        self.runners.retain(|r| !gone.contains(&r.root));
+        self.followers.retain(|r, _| !gone.contains(r));
+        self.followed.retain(|r, _| !gone.contains(r));
+        self.follow_grips.retain(|g, _| !gone.contains(g));
+        self.mirrors.retain(|m, _| !gone.contains(m));
+        self.feeds.retain(|a, _| !gone.contains(a));
     }
 
     /// Reads model file `bytes` (named, and its unit, in `body`) on a thread
@@ -1771,10 +1903,11 @@ impl Stage {
         // A few at a time: each holds its file and what is read of it, and
         // a large one is read for minutes.
         if self.importing.len() >= MOST_IMPORTS {
-            let _ = reply.send(
+            self.pending_replies.push((
+                reply,
                 serde_json::json!({ "ok": false, "error": "다른 모델을 읽는 중입니다. 끝난 뒤 다시 가져오세요" })
                     .to_string(),
-            );
+            ));
             return;
         }
         let req: Value = serde_json::from_str(body).unwrap_or_default();
@@ -1840,7 +1973,7 @@ impl Stage {
             });
             any = true;
             let answer = answer.unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }));
-            let _ = reply.send(answer.to_string());
+            self.pending_replies.push((reply, answer.to_string()));
         }
         self.importing = waiting;
         any
@@ -1854,6 +1987,7 @@ impl Stage {
             "programs": self.posing.saved_programs(scene),
             "cell": self.cell.to_saved(),
             "library": self.library.items_saved(),
+            "library_assets": self.library.asset_keys_saved(),
             "signals": self.cell.signals_saved(),
             // As Visual Components' interact: what is dragged by hand undoes
             // too — robots posed, doors left open.
@@ -1924,16 +2058,21 @@ impl Stage {
         // the machines, as it is.
         let now = self.snapshot(doc);
         let differs = |key: &str| state[key] != now[key];
-        if ["library", "cell", "signals", "programs"]
-            .iter()
-            .any(|k| differs(k))
-        {
+        let lib_diff = differs("library") || differs("library_assets");
+        if lib_diff || ["cell", "signals", "programs"].iter().any(|k| differs(k)) {
             self.runners.clear();
+            self.carrying = Default::default();
+            self.before_run = None;
+            self.clock.paused = false;
+            self.reach_key.clear();
+            self.reach_at = None;
             self.timeline = None;
-            if differs("library") {
-                self.library.restore_items(&list("library"));
+            self.timeline_told = None;
+            if lib_diff {
+                self.library
+                    .restore_snapshot(&list("library"), state.get("library_assets"));
             }
-            if differs("cell") || differs("library") {
+            if differs("cell") || lib_diff {
                 self.cell.restore(list("cell"));
             }
             if let Err(e) = self.cell.set_signals(&state["signals"]) {
@@ -1944,13 +2083,13 @@ impl Stage {
             self.posing.set_actives(&actives);
             self.plc_changed = true;
         }
-        if differs("held") || differs("library") || differs("programs") {
+        if differs("held") || lib_diff || differs("programs") {
             let scene = self.base.as_ref().unwrap_or(doc);
             for root in self.posing.set_held(&state["held"]) {
                 crate::pose::mark(scene, root, &mut self.placed);
             }
         }
-        if differs("doors") || differs("cell") || differs("library") {
+        if differs("doors") || differs("cell") || lib_diff {
             self.cell.set_doors(&state["doors"]);
         }
     }
@@ -2051,6 +2190,7 @@ fn offline(
         let any_asked = !asked.is_empty();
         // Asked, or moved on by the clock: a door sliding, a cycle running.
         let touched = stage.answer(&doc, asked);
+        let has_replies = any_asked || !stage.pending_replies.is_empty();
         // Another project opened: everything shown anew.
         let reset = stage.take_reset();
         let mut flushed = false;
@@ -2070,7 +2210,8 @@ fn offline(
             owed.1.removed.extend(more.removed);
             owed.1.settings |= more.settings;
         }
-        if owed_scene.is_some() && (any_asked || !stage.running() || sent.elapsed() >= UPDATE_EVERY)
+        if owed_scene.is_some()
+            && (has_replies || !stage.running() || sent.elapsed() >= UPDATE_EVERY)
         {
             let (posed, changes) = owed_scene.take().unwrap_or_default();
             server.update(posed.as_ref().unwrap_or(&doc), Some(&changes));
@@ -2090,12 +2231,13 @@ fn offline(
             server.state("contacts", &collide::contacts_json(shown, &contacts));
             checks.done(started.elapsed());
         }
-        tell_owed |= any_asked || touched || reset || stage.ticking();
-        if tell_owed && (any_asked || flushed || told.elapsed() >= UPDATE_EVERY) {
+        tell_owed |= has_replies || touched || reset || stage.ticking();
+        if tell_owed && (has_replies || flushed || told.elapsed() >= UPDATE_EVERY) {
             stage.tell(server, &doc, reset);
             told = Instant::now();
             tell_owed = false;
         }
+        stage.flush_replies();
     }
 }
 
@@ -2125,6 +2267,7 @@ fn reaches_plc(op: &str, body: &str, linked: bool) -> Option<&'static str> {
             | "ai_settings"
             | "share"
             | "update"
+            | "open_url"
     ) {
         return Some(
             "PLC·MTConnect 설정, 시나리오 불러오기, 되돌리기는 KYNEX를 실행한 컴퓨터에서만 할 수 있습니다",
@@ -2150,12 +2293,60 @@ fn reaches_plc(op: &str, body: &str, linked: bool) -> Option<&'static str> {
     None
 }
 
+/// Whether request `op` mutates scene/cell topology or history and must wait
+/// until an active flow or robot program run is stopped or reset.
+fn blocked_while_running(op: &str, body: &str) -> bool {
+    if library::is_op(op) || convenience::is_op(op) {
+        return true;
+    }
+    if op == "scenario" {
+        return serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v["action"].as_str().map(str::to_string))
+            .as_deref()
+            == Some("load");
+    }
+    matches!(
+        op,
+        "undo"
+            | "redo"
+            | "save_custom"
+            | "delete_custom"
+            | "import"
+            | "floor"
+            | "role"
+            | "auto"
+            | "point"
+            | "io"
+            | "plc"
+            | "signals"
+            | "mirror"
+            | "door_to"
+            | "flow_next"
+            | "flow_rework"
+            | "flow_recipe"
+            | "amr_lanes"
+            | "amr_lane"
+            | "flow_products"
+            | "flow_share"
+            | "flow_orders"
+            | "operator_skills"
+            | "flow_host"
+            | "flow_carrier"
+            | "hub_link"
+            | "flow_settings"
+    )
+}
+
 /// Whether request `op` can change the project, and so can be undone.
 /// Moving robots by hand, running and looking change nothing kept.
 fn undoable(op: &str) -> bool {
     !matches!(
         op,
         "" | "play"
+            | "pause"
+            | "resume"
+            | "reset_run"
             | "floor"
             | "flow"
             | "follow"
@@ -2164,12 +2355,16 @@ fn undoable(op: &str) -> bool {
             | "export"
             | "urscript"
             | "reach"
+            | "link_reach"
             | "program"
             | "routine_select"
+            | "steps_copy"
             | "undo"
             | "redo"
             | "project"
             | "plc_link"
+            | "ai_settings"
+            | "open_url"
             | "import"
     )
 }
@@ -2349,8 +2544,8 @@ pub(crate) fn lan_address() -> String {
 /// The default browser, on whichever system this is.
 pub(crate) fn open_browser(url: &str) {
     let result = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
@@ -2418,6 +2613,7 @@ mod tests {
         assert!(reaches_plc("ai_settings", "{}", false).is_some());
         assert!(reaches_plc("share", "{}", false).is_some());
         assert!(reaches_plc("update", "{}", false).is_some());
+        assert!(reaches_plc("open_url", "{}", false).is_some());
         let delay = r#"{"op":"add","step":{"type":"delay","seconds":1}}"#;
         assert!(reaches_plc("add", delay, false).is_none());
         assert!(reaches_plc("play", "{}", false).is_none());
@@ -2447,6 +2643,7 @@ mod tests {
                 file: None,
             }],
         );
+        stage.flush_replies();
         serde_json::from_str(&answer.recv().unwrap()).unwrap()
     }
 

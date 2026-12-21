@@ -122,7 +122,11 @@ struct Profile {
 impl Profile {
     fn new(distance: f64, speed: f64, accel: f64) -> Self {
         let distance = distance.abs();
-        if distance < 1e-12 || speed <= 0.0 || accel <= 0.0 {
+        if !distance.is_finite()
+            || !speed.is_finite()
+            || !accel.is_finite()
+            || !(distance >= 1e-12 && speed > 0.0 && accel > 0.0)
+        {
             return Self {
                 distance: 0.0,
                 accel: 1.0,
@@ -153,7 +157,13 @@ impl Profile {
     /// The share of the distance covered at `t`, the profile stretched to
     /// take `over` seconds instead.
     fn fraction(&self, t: f64, over: f64) -> f64 {
-        if self.duration <= 0.0 || over <= 0.0 {
+        if !t.is_finite()
+            || !over.is_finite()
+            || !self.duration.is_finite()
+            || self.duration <= 0.0
+            || over <= 0.0
+            || self.distance <= 0.0
+        {
             return 1.0;
         }
         let t = (t * self.duration / over).clamp(0.0, self.duration);
@@ -213,7 +223,8 @@ impl Segment {
             }
             Path::Linear { samples } => {
                 let last = samples.len() - 1;
-                if last == 0 || self.duration <= 0.0 {
+                if last == 0 || !t.is_finite() || !self.duration.is_finite() || self.duration <= 0.0
+                {
                     return samples[last].clone();
                 }
                 let x = (t / self.duration).clamp(0.0, 1.0) * last as f64;
@@ -244,7 +255,16 @@ impl Plan {
     /// it starts, moved on by every move started by then — two at once
     /// where they blend.
     pub fn at(&self, t: f64) -> Vec<f64> {
-        let t = t.clamp(0.0, self.duration);
+        let end = if self.duration.is_finite() && self.duration > 0.0 {
+            self.duration
+        } else {
+            0.0
+        };
+        let t = if t.is_finite() {
+            t.clamp(0.0, end)
+        } else {
+            0.0
+        };
         let mut q = self.start.clone();
         for seg in &self.segments {
             if seg.start > t {
@@ -260,6 +280,9 @@ impl Plan {
 
     /// The move under way `t` seconds in, by its index: the latest begun.
     pub fn segment_at(&self, t: f64) -> usize {
+        if !t.is_finite() {
+            return 0;
+        }
         self.segments
             .iter()
             .rposition(|s| s.start <= t)
@@ -271,9 +294,10 @@ impl Plan {
 /// first waypoint, made as the first waypoint says: a cycle that can run
 /// again.
 pub fn plan(kin: &Kinematics, tool: &Tool, waypoints: &[Waypoint], close: bool) -> Plan {
-    let start = waypoints
-        .first()
-        .map_or_else(|| kin.current.clone(), |w| w.positions.clone());
+    let start = waypoints.first().map_or_else(
+        || kin.current.clone(),
+        |w| normalize_positions(kin, &w.positions),
+    );
     let mut moves: Vec<(usize, usize)> = (1..waypoints.len()).map(|i| (i - 1, i)).collect();
     if close && waypoints.len() >= 2 {
         moves.push((waypoints.len() - 1, 0));
@@ -321,7 +345,7 @@ pub fn plan(kin: &Kinematics, tool: &Tool, waypoints: &[Waypoint], close: bool) 
 /// `b`'s way out. Never more than half of either, so that no three moves
 /// run at once.
 fn overlap(kin: &Kinematics, tool: &Tool, a: &Segment, b: &Segment, radius: f64) -> f64 {
-    if radius <= 0.0 || a.duration <= 0.0 || b.duration <= 0.0 {
+    if !radius.is_finite() || radius <= 0.0 || a.duration <= 0.0 || b.duration <= 0.0 {
         return 0.0;
     }
     let corner = kin.pose(b.origin(), tool).translation;
@@ -350,14 +374,34 @@ fn overlap(kin: &Kinematics, tool: &Tool, a: &Segment, b: &Segment, radius: f64)
         .min(b.duration / 2.0)
 }
 
+fn normalize_positions(kin: &Kinematics, q: &[f64]) -> Vec<f64> {
+    kin.vars
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            q.get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .or_else(|| kin.current.get(i).copied())
+                .unwrap_or(0.0)
+        })
+        .collect()
+}
+
 fn joint_move(kin: &Kinematics, from: &[f64], to: &[f64], speed: f64) -> Segment {
-    let speed = speed.clamp(0.01, 1.0);
+    let from = normalize_positions(kin, from);
+    let to = normalize_positions(kin, to);
+    let speed = if speed.is_finite() {
+        speed.clamp(0.01, 1.0)
+    } else {
+        0.1
+    };
     // Every joint's own quickest move; the slowest sets the pace, and the
     // rest follow its shape scaled down, so all arrive together.
     let profile = kin
         .vars
         .iter()
-        .zip(from.iter().zip(to))
+        .zip(from.iter().zip(&to))
         .map(|(var, (a, b))| {
             Profile::new(
                 b - a,
@@ -373,11 +417,7 @@ fn joint_move(kin: &Kinematics, from: &[f64], to: &[f64], speed: f64) -> Segment
         start: 0.0,
         duration: profile.duration,
         problems: Vec::new(),
-        path: Path::Joint {
-            from: from.to_vec(),
-            to: to.to_vec(),
-            profile,
-        },
+        path: Path::Joint { from, to, profile },
     }
 }
 
@@ -403,14 +443,24 @@ impl Track {
     /// where the three are in a line.
     fn through(a: DVec3, b: DVec3, c: DVec3) -> Self {
         let (u, v) = (b - a, c - a);
+        let (u2, v2) = (u.length_squared(), v.length_squared());
         let w = u.cross(v);
-        if w.length_squared() < 1e-12 {
+        let w2 = w.length_squared();
+        if !u2.is_finite()
+            || !v2.is_finite()
+            || !w2.is_finite()
+            || u2 <= 1e-18
+            || v2 <= 1e-18
+            || w2 <= 1e-8 * u2 * v2
+        {
             return Track::Line(a, c);
         }
-        let centre = a
-            + (v.cross(w) * u.length_squared() + w.cross(u) * v.length_squared())
-                / (2.0 * w.length_squared());
+        let centre = a + (v.cross(w) * u2 + w.cross(u) * v2) / (2.0 * w2);
         let radius = a.distance(centre);
+        let chord = a.distance(c).max(a.distance(b)).max(1e-6);
+        if !radius.is_finite() || radius <= 1e-9 || radius > 100.0 * chord {
+            return Track::Line(a, c);
+        }
         let x = (a - centre) / radius;
         let y = w.normalize().cross(x);
         // Going round from `a` about `w`, `b` comes before `c`.
@@ -424,13 +474,22 @@ impl Track {
             }
         };
         let angle = at(c);
+        let via_angle = at(b);
+        if !angle.is_finite()
+            || angle <= 1e-6
+            || !via_angle.is_finite()
+            || via_angle <= 0.0
+            || via_angle >= angle
+        {
+            return Track::Line(a, c);
+        }
         Track::Arc {
             centre,
             x,
             y,
             radius,
             angle,
-            via: at(b) / angle,
+            via: via_angle / angle,
         }
     }
 
@@ -467,6 +526,12 @@ fn linear_move(
     via: Option<&[f64]>,
     speed: f64,
 ) -> Segment {
+    let from_norm = normalize_positions(kin, from);
+    let to_norm = normalize_positions(kin, to);
+    let via_norm = via.map(|v| normalize_positions(kin, v));
+    let from = from_norm.as_slice();
+    let to = to_norm.as_slice();
+    let via = via_norm.as_deref();
     let (_, r0, p0) = kin.pose(from, tool).to_scale_rotation_translation();
     let (_, mut r1, p1) = kin.pose(to, tool).to_scale_rotation_translation();
     let track = match via {
@@ -479,7 +544,7 @@ fn linear_move(
     let guide = |s: f64| -> Vec<f64> {
         match (&track, via) {
             (Track::Arc { via: sv, .. }, Some(v)) if s < *sv => {
-                let k = s / sv;
+                let k = s / sv.max(1e-9);
                 from.iter().zip(v).map(|(a, b)| a + (b - a) * k).collect()
             }
             (Track::Arc { via: sv, .. }, Some(v)) => {
@@ -496,7 +561,12 @@ fn linear_move(
     // Fewer than six joints cannot hold every orientation on the way.
     let orient = kin.vars.len() >= 6;
     let angle = if orient { turn(r0, r1) } else { 0.0 };
-    let along = Profile::new(track.length(), speed.max(1e-3), LINEAR_ACCELERATION);
+    let clean_speed = if speed.is_finite() {
+        speed.max(1e-3)
+    } else {
+        0.1
+    };
+    let along = Profile::new(track.length(), clean_speed, LINEAR_ACCELERATION);
     let turning = Profile::new(angle, ANGULAR_SPEED, ANGULAR_ACCELERATION);
     let profile = if along.duration >= turning.duration {
         along
@@ -519,7 +589,7 @@ fn linear_move(
     // Once as asked, and once more slowed if a joint could not keep up.
     let mut pass = 0;
     loop {
-        let n = ((duration / SAMPLE).ceil() as usize).max(1);
+        let n = ((duration / SAMPLE).ceil() as usize).clamp(1, 10_000);
         samples = Vec::with_capacity(n + 1);
         samples.push(from.to_vec());
         let mut unreachable: Option<Problem> = None;
@@ -639,10 +709,15 @@ fn linear_move(
 /// The joint that moves fastest for its top speed between samples `dt`
 /// apart, and how many times its top speed that is.
 fn fastest(kin: &Kinematics, samples: &[Vec<f64>], dt: f64) -> (usize, f64) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return (0, 0.0);
+    }
     let mut worst = (0, 0.0);
     for pair in samples.windows(2) {
         for (i, var) in kin.vars.iter().enumerate() {
-            let ratio = (pair[1][i] - pair[0][i]).abs() / dt / var.velocity;
+            let a = pair[0].get(i).copied().unwrap_or(0.0);
+            let b = pair[1].get(i).copied().unwrap_or(0.0);
+            let ratio = (b - a).abs() / dt / var.velocity.max(1e-9);
             if ratio > worst.1 {
                 worst = (i, ratio);
             }
@@ -653,7 +728,11 @@ fn fastest(kin: &Kinematics, samples: &[Vec<f64>], dt: f64) -> (usize, f64) {
 
 /// The angle between two orientations.
 fn turn(a: DQuat, b: DQuat) -> f64 {
-    let mut d = (b * a.inverse()).normalize();
+    let raw = b * a.inverse();
+    if raw.length_squared() <= 1e-24 {
+        return 0.0;
+    }
+    let mut d = raw.normalize();
     if d.w < 0.0 {
         d = -d;
     }
@@ -662,7 +741,16 @@ fn turn(a: DQuat, b: DQuat) -> f64 {
 
 /// The tool point's path over a plan, sampled: for drawing it.
 pub fn trace(kin: &Kinematics, tool: &Tool, plan: &Plan, step: f64) -> Vec<DVec3> {
-    let n = ((plan.duration / step.max(1e-3)).ceil() as usize).clamp(1, 20_000);
+    let step = if step.is_finite() {
+        step.max(1e-3)
+    } else {
+        0.02
+    };
+    let n = if plan.duration.is_finite() && plan.duration > 0.0 {
+        ((plan.duration / step).ceil() as usize).clamp(1, 20_000)
+    } else {
+        1
+    };
     (0..=n)
         .map(|k| {
             let q = plan.at(plan.duration * k as f64 / n as f64);

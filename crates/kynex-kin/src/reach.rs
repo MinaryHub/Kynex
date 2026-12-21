@@ -52,7 +52,10 @@ pub fn reach(kin: &Kinematics, tool: &Tool, base: u64) -> Option<Reach> {
     // round Z at the same height and distance.
     let p0 = in_base(&q);
     let mut turned = q.clone();
-    turned[0] = kin.vars[0].clamp(q[0] + 0.5);
+    turned[0] = [0.5, -0.5]
+        .into_iter()
+        .map(|d| kin.vars[0].clamp(q[0] + d))
+        .find(|&v| (v - q[0]).abs() > 1e-6)?;
     let p1 = in_base(&turned);
     let flat = |p: DVec3| (p.x * p.x + p.y * p.y).sqrt();
     if (p0.z - p1.z).abs() > 1e-6 || (flat(p0) - flat(p1)).abs() > 1e-6 {
@@ -68,7 +71,6 @@ pub fn reach(kin: &Kinematics, tool: &Tool, base: u64) -> Option<Reach> {
         } else {
             (-std::f64::consts::PI, std::f64::consts::PI)
         };
-        let lo = lo.max(-std::f64::consts::PI);
         let hi = hi.min(lo + std::f64::consts::TAU);
         (lo, hi)
     };

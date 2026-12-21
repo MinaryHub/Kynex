@@ -249,6 +249,7 @@ function openCard(button, label) {
 
 let ids = 0;
 function decorate(label) {
+  if (label.closest('.conv-modal')) return;
   if (label.querySelector(':scope > .help-q')) return;
   if (!label.querySelector('input, select, textarea')) return;
   const button = document.createElement('button');

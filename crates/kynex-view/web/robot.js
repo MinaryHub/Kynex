@@ -8,7 +8,7 @@
 import * as THREE from 'three';
 import { TransformControls } from '/vendor/TransformControls.js';
 import { tFor, tr } from './i18n.js';
-import { post } from './ui.js';
+import { post, saveBlob } from './ui.js';
 
 const t = tFor('robot');
 
@@ -1673,6 +1673,7 @@ export class RobotPanel {
       if (this.edge?.root === r.root) this.stopEdge();
       else {
         this.stopEdge();
+        this.ctx.onModeStart?.('robotPick');
         this.edge = { root: r.root, picked: null, line: null };
         this.setEdgeButton(r.root, true);
         this.ctx.toast(t('부품의 모서리 가까이를 누르세요'));
@@ -1728,12 +1729,7 @@ export class RobotPanel {
       this.programOp(r, { op: going ? 'stop' : 'play' });
     } else if (act === 'export') {
       this.programOp(r, { op: 'export', vendor: e.target.closest('[data-vendor]').dataset.vendor }, (answer) => {
-        // Handed to the browser as a file to keep.
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(new Blob([answer.script], { type: 'text/plain' }));
-        link.download = answer.file;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        saveBlob(answer.script, answer.file, 'text/plain;charset=utf-8');
         this.ctx.toast(t('{file}을(를) 내려받았습니다', { file: answer.file }));
       });
     } else if (act === 'clear') {
@@ -1889,7 +1885,7 @@ export class RobotPanel {
       const point = this.programs[r.root]?.steps[index];
       const v = Number(e.target.value);
       if (point && Number.isFinite(v) && v > 0) {
-        this.programOp(r, { op: 'edit', index, speed: point.kind === 'linear' ? v / 1000 : v / 100 });
+        this.programOp(r, { op: 'edit', index, speed: point.kind !== 'joint' ? v / 1000 : v / 100 });
       }
     }
   }

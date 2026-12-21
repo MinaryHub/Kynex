@@ -1259,7 +1259,7 @@ impl Session {
             let mut out = Out::default();
             out.0.extend(b"OPNF");
             out.u32((8 + 4 + security.0.len() + plain.0.len()) as u32)
-                .u32(0);
+                .u32(self.channel);
             out.0.extend(security.0);
             out.0.extend(plain.0);
             return Ok(out.0);
@@ -1271,7 +1271,10 @@ impl Session {
         // Padded to whole blocks of the server's key, the signature
         // KYNEX's key long.
         let cipher_block = c.server.key_bytes();
-        let plain_block = cipher_block - 42;
+        let plain_block = cipher_block
+            .checked_sub(42)
+            .filter(|&b| b > 0)
+            .ok_or("OPC UA: 서버 RSA 키 길이가 유효하지 않습니다")?;
         let signature = c.identity.key_bytes();
         let extra = cipher_block > 256;
         let used = plain.0.len() + 1 + usize::from(extra) + signature;
@@ -1285,7 +1288,7 @@ impl Session {
         let size = 8 + 4 + security.0.len() + blocks * cipher_block;
         let mut head = Out::default();
         head.0.extend(b"OPNF");
-        head.u32(size as u32).u32(0);
+        head.u32(size as u32).u32(self.channel);
         head.0.extend(&security.0);
         let mut signed = head.0.clone();
         signed.extend(&plain.0);

@@ -119,7 +119,15 @@ fn address(broker: &str) -> String {
         .trim()
         .trim_start_matches("mqtt://")
         .trim_end_matches('/');
-    if broker
+    if broker.starts_with('[') {
+        if broker.contains("]:") {
+            broker.to_string()
+        } else {
+            format!("{broker}:{PORT}")
+        }
+    } else if broker.bytes().filter(|&b| b == b':').count() > 1 {
+        format!("[{broker}]:{PORT}")
+    } else if broker
         .rsplit_once(':')
         .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
     {
@@ -245,7 +253,7 @@ impl Client {
                     String::from_utf8_lossy(rest.get(2..2 + n).ok_or("MQTT: short")?).into_owned();
                 // A packet id after the topic, at QoS 1 or 2.
                 let skip = if first & 0x06 != 0 { 2 } else { 0 };
-                let payload = rest.get(2 + n + skip..).unwrap_or_default().to_vec();
+                let payload = rest.get(2 + n + skip..).ok_or("MQTT: short")?.to_vec();
                 Ok(Some((topic, payload)))
             }
             Ok(Some((0xd0, _))) => {
@@ -259,6 +267,7 @@ impl Client {
 
     pub fn close(mut self) {
         let _ = self.stream.write_all(&[0xe0, 0]);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -266,7 +275,7 @@ impl Client {
 fn wait(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let start = Instant::now();
     loop {
-        if let Some(p) = poll(stream, 1 << 16)? {
+        if let Some(p) = poll(stream, 1 << 20)? {
             return Ok(p);
         }
         if start.elapsed() >= Duration::from_secs(3) {
@@ -330,6 +339,7 @@ struct Shared {
     error: Option<String>,
     at: Option<Instant>,
     connected: bool,
+    stream: Option<TcpStream>,
 }
 
 /// A broker followed on a thread of its own: subscribed, read as it
@@ -359,6 +369,12 @@ impl Feed {
                             let mut s = s.lock().unwrap();
                             s.connected = true;
                             s.error = None;
+                            s.stream = client.stream.try_clone().ok();
+                        }
+                        if st.load(Ordering::Relaxed) {
+                            s.lock().unwrap().stream = None;
+                            client.close();
+                            break;
                         }
                         while !st.load(Ordering::Relaxed) {
                             match client.next() {
@@ -383,7 +399,11 @@ impl Feed {
                                 }
                             }
                         }
-                        s.lock().unwrap().connected = false;
+                        {
+                            let mut s = s.lock().unwrap();
+                            s.connected = false;
+                            s.stream = None;
+                        }
                         client.close();
                     }
                     Err(e) => s.lock().unwrap().error = Some(e),
@@ -421,9 +441,15 @@ impl Feed {
 }
 
 impl Drop for Feed {
-    /// Told to stop, the thread ends within a read's time by itself.
+    /// Told to stop, the socket is shut down so the worker thread wakes and
+    /// releases its connection promptly.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.shared.lock() {
+            if let Some(stream) = s.stream.take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
         drop(self.thread.take());
     }
 }

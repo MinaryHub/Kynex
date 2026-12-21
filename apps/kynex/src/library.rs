@@ -1453,6 +1453,12 @@ pub struct Library {
     customs: Vec<Custom>,
     /// The user's own robots, as imported (`model`).
     models: Vec<RobotModel>,
+    /// Session-wide archive of custom equipment and robot models so undo/redo
+    /// of `save_custom`, `delete_custom`, and `import` (and loading scenarios)
+    /// can restore definitions in O(1) without duplicating base64 mesh/zip
+    /// payloads in every history snapshot.
+    archived_customs: BTreeMap<String, Custom>,
+    archived_models: BTreeMap<String, RobotModel>,
     /// The `templates` event as last made: made again when the user's own
     /// equipment changes.
     thumbs: Option<String>,
@@ -1470,26 +1476,45 @@ pub struct Library {
 type Copied = (DVec3, Option<f64>);
 impl Library {
     pub fn from_saved(saved: &[Value]) -> Self {
+        let customs: Vec<Custom> = saved
+            .iter()
+            .filter_map(|v| Custom::of_json(&v["custom"]))
+            .collect();
+        let models: Vec<RobotModel> = saved
+            .iter()
+            .filter_map(|v| RobotModel::of_json(&v["robot_model"]))
+            .collect();
+        let archived_customs = customs.iter().map(|c| (c.key.clone(), c.clone())).collect();
+        let archived_models = models.iter().map(|m| (m.key.clone(), m.clone())).collect();
         let mut library = Self {
-            customs: saved
-                .iter()
-                .filter_map(|v| Custom::of_json(&v["custom"]))
-                .collect(),
-            models: saved
-                .iter()
-                .filter_map(|v| RobotModel::of_json(&v["robot_model"]))
-                .collect(),
+            customs,
+            models,
+            archived_customs,
+            archived_models,
             ..Self::default()
         };
+        library.load_items(saved);
+        library
+    }
+
+    fn load_items(&mut self, saved: &[Value]) {
+        self.items.clear();
+        self.next = 0;
         for v in saved {
             let (Some(id), Some(key)) = (v["id"].as_u64(), v["template"].as_str()) else {
                 continue;
             };
             if template(key).is_none()
-                && !library.customs.iter().any(|c| c.key == key)
-                && !library.models.iter().any(|m| m.key == key)
+                && !self.customs.iter().any(|c| c.key == key)
+                && !self.models.iter().any(|m| m.key == key)
             {
-                continue;
+                if let Some(c) = self.archived_customs.get(key).cloned() {
+                    self.customs.push(c);
+                } else if let Some(m) = self.archived_models.get(key).cloned() {
+                    self.models.push(m);
+                } else {
+                    continue;
+                }
             }
             let at = match v["at"].as_array().map(Vec::as_slice) {
                 Some([x, y, z]) => DVec3::new(
@@ -1507,7 +1532,7 @@ impl Library {
                         .collect()
                 })
                 .unwrap_or_default();
-            library.items.push(Item {
+            self.items.push(Item {
                 id,
                 template: key.to_string(),
                 name: v["name"].as_str().unwrap_or(key).to_string(),
@@ -1519,43 +1544,80 @@ impl Library {
                 locked: v["locked"] == true,
                 price: v["price"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0e9),
             });
-            library.next = library.next.max(id);
+            self.next = self.next.max(id);
         }
-        library
     }
 
-    /// Puts the equipment `saved` in place of this: a scenario taken back.
-    /// What was shown goes from the viewers.
-    pub fn restore(&mut self, saved: &[Value]) {
+    /// Restores placed items from `saved` while preserving this library's
+    /// custom CAD equipment and imported URDF robot models (recovering any
+    /// deleted custom asset referenced by `saved` from the in-memory archive).
+    pub fn restore_items(&mut self, saved: &[Value]) {
+        self.restore_snapshot(saved, None);
+    }
+
+    /// Restores placed items and (when `asset_keys` is provided from an
+    /// undo/redo snapshot) the exact active custom equipment and robot model
+    /// lists in O(1) without re-decoding base64 meshes or URDF zips.
+    pub fn restore_snapshot(&mut self, saved: &[Value], asset_keys: Option<&Value>) {
         let mut gone = std::mem::take(&mut self.removed);
         gone.extend(self.shown.values().flatten().copied());
-        *self = Self::from_saved(saved);
+        self.shown.clear();
+        self.built.clear();
+
+        // Absorb any inline custom/model definitions from legacy scenarios.
+        for v in saved {
+            if let Some(c) = Custom::of_json(&v["custom"]) {
+                self.archived_customs.insert(c.key.clone(), c.clone());
+                if asset_keys.is_none() {
+                    if let Some(pos) = self.customs.iter().position(|x| x.key == c.key) {
+                        self.customs[pos] = c;
+                    } else {
+                        self.customs.push(c);
+                    }
+                }
+            }
+            if let Some(m) = RobotModel::of_json(&v["robot_model"]) {
+                self.archived_models.insert(m.key.clone(), m.clone());
+                if asset_keys.is_none() {
+                    if let Some(pos) = self.models.iter().position(|x| x.key == m.key) {
+                        self.models[pos] = m;
+                    } else {
+                        self.models.push(m);
+                    }
+                }
+            }
+        }
+
+        if let Some(keys) = asset_keys {
+            if let Some(ckeys) = keys["customs"].as_array() {
+                self.customs = ckeys
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|k| self.archived_customs.get(k).cloned())
+                    .collect();
+            }
+            if let Some(mkeys) = keys["models"].as_array() {
+                self.models = mkeys
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|k| self.archived_models.get(k).cloned())
+                    .collect();
+            }
+        }
+
+        self.load_items(saved);
+        self.thumbs = None;
         self.removed = gone;
         self.items_changed = true;
     }
 
-    /// Restores placed items from `saved` while preserving this library's
-    /// custom CAD equipment and imported URDF robot models (unless `saved`
-    /// supplies its own definitions for the same keys). Avoids duplicating
-    /// heavy mesh/zip payloads in every scenario and undo snapshot.
-    pub fn restore_items(&mut self, saved: &[Value]) {
-        let mut combined = self.assets_saved();
-        let has_custom = |key: &str, list: &[Value]| list.iter().any(|v| v["custom"]["key"] == key);
-        let has_model =
-            |key: &str, list: &[Value]| list.iter().any(|v| v["robot_model"]["key"] == key);
-        // If `saved` brings its own asset definitions (legacy scenarios),
-        // let them take precedence.
-        combined.retain(|a| {
-            if let Some(k) = a["custom"]["key"].as_str() {
-                !has_custom(k, saved)
-            } else if let Some(k) = a["robot_model"]["key"].as_str() {
-                !has_model(k, saved)
-            } else {
-                false
-            }
-        });
-        combined.extend(saved.iter().cloned());
-        self.restore(&combined);
+    /// Lightweight list of active custom equipment and robot model keys for
+    /// undo/redo snapshots.
+    pub fn asset_keys_saved(&self) -> Value {
+        json!({
+            "customs": self.customs.iter().map(|c| &c.key).collect::<Vec<_>>(),
+            "models": self.models.iter().map(|m| &m.key).collect::<Vec<_>>(),
+        })
     }
 
     /// Only the heavy reusable asset definitions (custom CAD meshes and
@@ -1567,6 +1629,21 @@ impl Library {
             .chain(
                 self.models
                     .iter()
+                    .map(|m| json!({ "robot_model": m.to_json() })),
+            )
+            .collect()
+    }
+
+    /// All reusable asset definitions seen in this session (including archived
+    /// ones) so background scenario comparisons can instantiate scenarios even
+    /// if a custom asset was later deleted from the live palette.
+    pub fn all_assets_saved(&self) -> Vec<Value> {
+        self.archived_customs
+            .values()
+            .map(|c| json!({ "custom": c.to_json() }))
+            .chain(
+                self.archived_models
+                    .values()
                     .map(|m| json!({ "robot_model": m.to_json() })),
             )
             .collect()
@@ -1633,11 +1710,14 @@ impl Library {
     /// A robot read (`RobotModel::from_file`) kept as a robot of the
     /// user's own, under a key of its own. Returns that key.
     pub fn add_model(&mut self, mut model: RobotModel) -> String {
-        let key = (self.models.len() + 1..)
+        let key = (self.archived_models.len() + 1..)
             .map(|k| format!("robot_{k}"))
-            .find(|k| !self.models.iter().any(|m| m.key == *k))
+            .find(|k| {
+                !self.models.iter().any(|m| m.key == *k) && !self.archived_models.contains_key(k)
+            })
             .expect("a free key");
         model.key = key.clone();
+        self.archived_models.insert(key.clone(), model.clone());
         self.models.push(model);
         self.thumbs = None;
         self.items_changed = true;
@@ -2315,16 +2395,20 @@ impl Library {
                 role,
             });
         }
-        let n = self.customs.len() + 1;
+        let n = self.archived_customs.len() + 1;
         let key = (n..)
             .map(|k| format!("custom_{k}"))
-            .find(|k| !self.customs.iter().any(|c| c.key == *k))
+            .find(|k| {
+                !self.customs.iter().any(|c| c.key == *k) && !self.archived_customs.contains_key(k)
+            })
             .unwrap();
-        self.customs.push(Custom {
+        let custom = Custom {
             key: key.clone(),
             name: name.chars().take(40).collect(),
             nodes,
-        });
+        };
+        self.archived_customs.insert(key.clone(), custom.clone());
+        self.customs.push(custom);
         self.thumbs = None;
         self.items_changed = true;
         Ok(key)

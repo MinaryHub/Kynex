@@ -548,7 +548,13 @@ export class ChatPanel {
           params: objectOf(a.params),
         });
         if (!r.ok) return r;
-        if (a.name) await post({ op: 'rename', item: r.item, name: a.name });
+        if (a.name) {
+          const ren = await post({ op: 'rename', item: r.item, name: a.name });
+          if (!ren.ok) {
+            await this.settle();
+            return { ok: false, item: r.item, error: ren.error };
+          }
+        }
         await this.settle();
         return { ok: true, item: r.item, name: a.name };
       }
@@ -606,12 +612,21 @@ export class ChatPanel {
       }
       case 'kynex_request': {
         const req = objectOf(a.request);
+        const op = String(req.op ?? '');
         const blocked = new Set([
           'ai_settings', 'plc_link', 'plc', 'signals', 'mirror', 'follow',
-          'share', 'update', 'project',
+          'share', 'update', 'project', 'open_url', 'steps_paste',
         ]);
-        if (blocked.has(String(req.op ?? ''))) {
-          return { ok: false, error: `op '${req.op}' is not allowed from AI chat` };
+        const touchesPlcStep = (step) =>
+          step &&
+          typeof step === 'object' &&
+          (['signal_set', 'signal_wait'].includes(step.type) || step.cond?.kind === 'plc');
+        if (
+          blocked.has(op) ||
+          (op === 'scenario' && req.action === 'load') ||
+          (['add', 'edit'].includes(op) && touchesPlcStep(req.step))
+        ) {
+          return { ok: false, error: `op '${op}' is not allowed from AI chat` };
         }
         return post(req);
       }

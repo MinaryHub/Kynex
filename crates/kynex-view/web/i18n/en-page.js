@@ -46,7 +46,7 @@ export default {
   'Kreate 세션을 기다리는 중': 'Waiting for a Kreate session',
   'Kreate에서': 'In Kreate, choose',
   '파일 ▸ 공동 편집 세션 ▸ 이 장면으로 세션 열기': 'File ▸ Collaboration session ▸ Open session with this scene',
-  '를 누르면 장면이 여기에 나타납니다.': 'and the scene will appear here.',
+  '를 누르면 장면이 여기에 나타납니다.': ' and the scene will appear here.',
 
   // ---- toolbar
   '보기': 'View',
@@ -535,4 +535,10 @@ export default {
   '3D 설비 상태 색 토글': 'Toggle 3D state colors',
   '타임라인 · 통계 · 시나리오 패널': 'Timeline · Statistics · Scenarios',
   '하단 패널': 'Bottom panel',
+  '초': 's',
+  'API 주소 (선택)': 'API URL (optional)',
+  '비우면 기본 주소 (사내·로컬 LLM 주소 입력 가능)': 'Leave blank for default (or enter custom/local LLM URL)',
+  'Ctrl+클릭': 'Ctrl+click',
+  '요청을 처리하지 못했습니다': 'Could not complete the request',
+  '저장하지 못했습니다: {error}': 'Could not save: {error}',
 };

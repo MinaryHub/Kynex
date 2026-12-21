@@ -11,6 +11,7 @@
 //! empty seed would wipe the scene of the Kreate that arrives next. So when
 //! the session is not yet seeded KYNEX steps back out and knocks again later.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use kreate_collab::client::{Connection, Incoming};
@@ -20,6 +21,23 @@ use kreate_scene::{Changes, Document};
 
 /// The room a Kreate session uses: Kreate offers no other.
 const ROOM: &str = "main";
+
+fn normalize_address(raw: String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{DEFAULT_PORT}")
+        }
+    } else if trimmed.bytes().filter(|&b| b == b':').count() > 1 {
+        format!("[{trimmed}]:{DEFAULT_PORT}")
+    } else if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{DEFAULT_PORT}")
+    }
+}
 
 /// Where the session is and how to get in.
 #[derive(Clone, Debug)]
@@ -37,14 +55,8 @@ pub struct LinkConfig {
 
 impl LinkConfig {
     pub fn new(address: impl Into<String>) -> Self {
-        let address = address.into();
-        let address = if address.contains(':') {
-            address
-        } else {
-            format!("{address}:{DEFAULT_PORT}")
-        };
         Self {
-            address,
+            address: normalize_address(address.into()),
             key: String::new(),
             name: "KYNEX".into(),
             retry: Duration::from_secs(1),
@@ -87,6 +99,7 @@ enum State {
 pub struct KreateLink {
     config: LinkConfig,
     conn: Option<Connection>,
+    connecting: Option<Receiver<std::io::Result<Connection>>>,
     state: State,
     doc: Document,
     next_try: Instant,
@@ -103,6 +116,7 @@ impl KreateLink {
         Self {
             config,
             conn: None,
+            connecting: None,
             state: State::Offline,
             doc: Document::new(),
             next_try: Instant::now(),
@@ -139,8 +153,30 @@ impl KreateLink {
     /// again when it is time to.
     pub fn poll(&mut self) -> Vec<LinkEvent> {
         let mut events = Vec::new();
-        if self.conn.is_none() && Instant::now() >= self.next_try {
-            self.knock(&mut events);
+        if self.conn.is_none() {
+            if let Some(rx) = &self.connecting {
+                match rx.try_recv() {
+                    Ok(Ok(conn)) => {
+                        self.connecting = None;
+                        self.conn = Some(conn);
+                        self.state = State::Knocking;
+                    }
+                    Ok(Err(e)) => {
+                        self.connecting = None;
+                        self.go_offline(LinkEvent::Offline(e.to_string()), &mut events);
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        self.connecting = None;
+                        self.go_offline(
+                            LinkEvent::Offline("connect worker exited".into()),
+                            &mut events,
+                        );
+                    }
+                }
+            } else if Instant::now() >= self.next_try {
+                self.knock();
+            }
         }
         let arrived = match &self.conn {
             Some(conn) => conn.poll(),
@@ -172,19 +208,16 @@ impl KreateLink {
         }
     }
 
-    fn knock(&mut self, events: &mut Vec<LinkEvent>) {
-        match Connection::open(
-            &self.config.address,
-            &self.config.name,
-            ROOM,
-            &self.config.key,
-        ) {
-            Ok(conn) => {
-                self.conn = Some(conn);
-                self.state = State::Knocking;
-            }
-            Err(e) => self.go_offline(LinkEvent::Offline(e.to_string()), events),
-        }
+    fn knock(&mut self) {
+        let address = self.config.address.clone();
+        let name = self.config.name.clone();
+        let key = self.config.key.clone();
+        let (tx, rx) = mpsc::channel();
+        self.connecting = Some(rx);
+        self.state = State::Knocking;
+        std::thread::spawn(move || {
+            let _ = tx.send(Connection::open(&address, &name, ROOM, &key));
+        });
     }
 
     fn take(&mut self, msg: Msg, body: &[u8], events: &mut Vec<LinkEvent>) {
@@ -245,11 +278,35 @@ impl KreateLink {
 
     fn go_offline(&mut self, event: LinkEvent, events: &mut Vec<LinkEvent>) {
         self.conn = None;
+        self.connecting = None;
         self.state = State::Offline;
         self.next_try = Instant::now() + self.config.retry;
         if self.last_out.as_ref() != Some(&event) {
             self.last_out = Some(event.clone());
             events.push(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_hostname_and_ipv6_addresses_normalize_cleanly() {
+        assert_eq!(
+            LinkConfig::new("127.0.0.1").address,
+            format!("127.0.0.1:{DEFAULT_PORT}")
+        );
+        assert_eq!(LinkConfig::new("127.0.0.1:9000").address, "127.0.0.1:9000");
+        assert_eq!(
+            LinkConfig::new("::1").address,
+            format!("[::1]:{DEFAULT_PORT}")
+        );
+        assert_eq!(
+            LinkConfig::new("[::1]").address,
+            format!("[::1]:{DEFAULT_PORT}")
+        );
+        assert_eq!(LinkConfig::new("[::1]:9000").address, "[::1]:9000");
     }
 }

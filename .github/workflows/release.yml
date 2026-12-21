@@ -130,10 +130,12 @@ jobs:
               "$SDKMANAGER" "ndk;28.2.13676358"
             fi
           fi
-          if [ -n "${KYNEX_KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$KYNEX_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/kynex.keystore"
-            export KYNEX_KEYSTORE="$RUNNER_TEMP/kynex.keystore"
+          if [ -z "${KYNEX_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::KYNEX_KEYSTORE_BASE64 secret is required so release APKs are consistently signed for in-place upgrades." >&2
+            exit 1
           fi
+          printf '%s' "$KYNEX_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/kynex.keystore"
+          export KYNEX_KEYSTORE="$RUNNER_TEMP/kynex.keystore"
           ./tools/android.sh
           major_minor=$(sed -nE 's/^version = "([0-9]+\.[0-9]+)\..*/\1/p' Cargo.toml | head -1)
           since=$(git log -1 --format=%H -G '^version = ' -- ':(top)Cargo.toml')
@@ -168,8 +170,21 @@ jobs:
           (cd dist && sha256sum KYNEX-* > SHA256SUMS.txt)
           ls -l dist
           cat dist/SHA256SUMS.txt
-          gh release create "v$V" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$SHA" \
-            --title "KYNEX $V" \
-            --notes "KYNEX $V ($SHA) — Windows (설치 파일·MSI·zip), Linux x64, macOS arm64, Android arm64 (APK)."
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$V" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            CURRENT_LATEST=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null | sed 's/^v//' || true)
+            MAKE_LATEST=true
+            if [ -n "$CURRENT_LATEST" ]; then
+              TOP=$(printf '%s\n%s\n' "$CURRENT_LATEST" "$V" | sort -V | tail -n1)
+              if [ "$TOP" != "$V" ]; then
+                MAKE_LATEST=false
+              fi
+            fi
+            gh release create "v$V" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --latest="$MAKE_LATEST" \
+              --title "KYNEX $V" \
+              --notes "KYNEX $V ($SHA) — Windows (설치 파일·MSI·zip), Linux x64, macOS arm64, Android arm64 (APK)."
+          fi

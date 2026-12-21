@@ -93,6 +93,7 @@ export class LibraryPanel {
     }
     // A template picked to be placed with the next click on the scene.
     this.armed = null;
+    this.lastPlacedRoot = null;
     // One move on its way at a time; the newest waits.
     this.moving = { busy: false, next: null };
 
@@ -194,6 +195,7 @@ export class LibraryPanel {
     // Alt held: let go where it is, connected to nothing.
     this.alt = false;
     for (const type of ['keydown', 'keyup']) window.addEventListener(type, (e) => (this.alt = e.altKey));
+    window.addEventListener('blur', () => (this.alt = false));
     const changed = () => {
       if (!this.dragging || this.handleItem == null) return;
       // Its turn about Z, then its tilt about Y and X, as the item keeps
@@ -468,9 +470,13 @@ export class LibraryPanel {
   removeSelected() {
     const items = this.groupItems();
     if (!items.length) return false;
-    this.showHandle(null);
-    this.send(items.length > 1 ? { op: 'remove', items: items.map((i) => i.id) } : { op: 'remove', item: items[0].id });
-    this.ctx.select(null);
+    this.send(
+      items.length > 1 ? { op: 'remove', items: items.map((i) => i.id) } : { op: 'remove', item: items[0].id },
+      () => {
+        this.showHandle(null);
+        this.ctx.select(null);
+      },
+    );
     return true;
   }
 
@@ -538,9 +544,9 @@ export class LibraryPanel {
     return this.dragging || over || performance.now() - this.draggedAt < 250;
   }
 
-  // Whether the pointer is over one of the gizmo's arrows or rings.
+  // Whether the pointer is over one of the gizmo's arrows, planes, or rings.
   gizmoAxis() {
-    return ['X', 'Y', 'Z'].includes(this.handle.axis) || ['X', 'Y', 'Z'].includes(this.turner.axis);
+    return this.handle.axis !== null || this.turner.axis !== null;
   }
 
   // A click on the scene, while a template is picked: placed there.
@@ -556,6 +562,7 @@ export class LibraryPanel {
   arm(key) {
     // Nothing picked to place while a run is on.
     if (key && this.ctx.refuseWhileRunning()) key = null;
+    if (key) this.ctx.onModeStart?.('arm');
     this.armed = key;
     for (const el of this.list.querySelectorAll('[data-template]')) el.classList.toggle('armed', el.dataset.template === key);
     this.ctx.canvas.classList.toggle('placing', !!key);
@@ -590,17 +597,20 @@ export class LibraryPanel {
       },
       (a) => {
         const snapMsg = a.snapped ? t(' · {name}에 맞붙였습니다', { name: tr(a.snapped) }) : '';
-        const linked = wantLink && (a.snapped_flow || linkFrom);
+        const linked = a.auto_linked === true;
         const linkMsg = linked ? t(' · 물류 흐름 자동 연결') : '';
         this.ctx.toast(t('{name}을(를) 놓았습니다', { name: tr(tpl?.name ?? key) }) + snapMsg + linkMsg);
-        if (a.root && linked) this.selectWhenHere([a.root]);
+        if (a.root) {
+          this.lastPlacedRoot = a.root;
+          if (wantLink || linked) this.selectWhenHere([a.root]);
+        }
       },
     );
   }
 
   saySnapped(answer) {
     if (answer.snapped) {
-      const linkMsg = answer.snapped_flow && this.autoLink ? t(' · 물류 흐름 자동 연결') : '';
+      const linkMsg = answer.auto_linked === true ? t(' · 물류 흐름 자동 연결') : '';
       this.ctx.toast(t('{name}에 맞붙였습니다', { name: tr(answer.snapped) }) + linkMsg);
     }
   }
@@ -818,7 +828,7 @@ export class LibraryPanel {
     for (let k = 1; k < n; k++) for (const i of items) copies.push({ item: i.id, ...place(i, k) });
     if (copies.length > 200) return this.ctx.toast(t('한 번에 200개까지 복사합니다'));
     this.send({ op: 'duplicate', copies, ...(chainFlow ? { chain_flow: true } : {}) }, (a) => {
-      const linkMsg = chainFlow ? t(' · 물류 흐름 순차 연결') : '';
+      const linkMsg = a.auto_linked === true ? t(' · 물류 흐름 순차 연결') : '';
       this.ctx.toast(t('{what}: 장비 {n}개를 놓았습니다', { what: said, n: a.made.length }) + linkMsg);
       this.selectWhenHere(a.made.map((m) => m.root));
     });

@@ -103,19 +103,66 @@ impl Cond {
     }
 }
 
+/// Safe variable identifier stem (up to 24 characters) for controller code.
+pub fn var_ident(name: &str) -> String {
+    identifier(name).chars().take(24).collect()
+}
+
+/// Validates pallet indices, non-empty slot lists, and condition operators
+/// before any vendor exporter generates controller code.
+pub fn check_pallets(export: &Export) -> Result<(), String> {
+    for pallet in &export.pallets {
+        if pallet.at.is_empty() {
+            return Err(format!("팔레트 '{}'에 칸이 없습니다", pallet.name));
+        }
+    }
+    for m in &export.moves {
+        if let Some(Place { pallet, from }) = m.place {
+            let Some(p) = export.pallets.get(pallet) else {
+                return Err(format!(
+                    "지점 '{}'의 팔레트 참조가 유효하지 않습니다",
+                    m.name
+                ));
+            };
+            if from >= p.at.len() {
+                return Err(format!(
+                    "지점 '{}'의 팔레트 칸 번호({})가 범위를 벗어났습니다",
+                    m.name, from
+                ));
+            }
+        }
+    }
+    for op in export.ops() {
+        match op {
+            Op::Next { pallet } if *pallet >= export.pallets.len() => {
+                return Err("팔레트 다음 칸 명령의 대상 팔레트가 유효하지 않습니다".into());
+            }
+            Op::If(Cond::Var { cmp, .. }) | Op::While(Cond::Var { cmp, .. })
+                if !matches!(*cmp, "==" | "!=" | "<" | ">" | "<=" | ">=") =>
+            {
+                return Err(format!("지원하지 않는 비교 연산자입니다: {cmp}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The variables `ops` set or test, each once, in the order first met: to
 /// be made, at 0, before the program starts.
 pub fn variables<'a>(ops: impl Iterator<Item = &'a Op>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for op in ops {
         let name = match op {
-            Op::SetVar { name, .. } => Some(name),
-            Op::If(Cond::Var { name, .. }) | Op::While(Cond::Var { name, .. }) => Some(name),
+            Op::SetVar { name, .. } => Some(var_ident(name)),
+            Op::If(Cond::Var { name, .. }) | Op::While(Cond::Var { name, .. }) => {
+                Some(var_ident(name))
+            }
             _ => None,
         };
         if let Some(n) = name {
-            if !out.contains(n) {
-                out.push(n.clone());
+            if !out.contains(&n) {
+                out.push(n);
             }
         }
     }

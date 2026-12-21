@@ -40,6 +40,14 @@ impl Shape {
     }
 
     pub fn new(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
+        let len = positions.len();
+        let triangles: Vec<[u32; 3]> = triangles
+            .into_iter()
+            .filter(|t| {
+                t.iter()
+                    .all(|&idx| (idx as usize) < len && positions[idx as usize].is_finite())
+            })
+            .collect();
         let bvh = Bvh::build(&positions, &triangles);
         Self {
             positions,
@@ -95,7 +103,10 @@ pub fn contact(a: &Body, b: &Body) -> Option<DVec3> {
     } else {
         (b, a)
     };
-    if small.shape.triangles() == 0 || !big.bounds().intersects(&small.bounds()) {
+    if small.shape.triangles() == 0
+        || big.world.matrix3.determinant().abs() <= 1e-18
+        || !big.bounds().intersects(&small.bounds())
+    {
         return None;
     }
     let into_big = big.world.inverse() * small.world;
@@ -124,12 +135,16 @@ pub fn contact(a: &Body, b: &Body) -> Option<DVec3> {
 /// How near `a` and `b` come, if nearer than `within` metres: the distance,
 /// and the nearest points on each, in the world. Zero where they cross.
 pub fn nearest(a: &Body, b: &Body, within: f64) -> Option<(f64, DVec3, DVec3)> {
+    if !within.is_finite() || within < 0.0 {
+        return None;
+    }
     let (big, small, swapped) = if a.shape.triangles() >= b.shape.triangles() {
         (a, b, false)
     } else {
         (b, a, true)
     };
     if small.shape.triangles() == 0
+        || big.world.matrix3.determinant().abs() <= 1e-18
         || !big
             .bounds()
             .expanded(within as f32)
@@ -145,7 +160,7 @@ pub fn nearest(a: &Body, b: &Body, within: f64) -> Option<(f64, DVec3, DVec3)> {
         .length()
         .min(m.y_axis.length())
         .min(m.z_axis.length());
-    if shrink <= 0.0 {
+    if shrink <= 1e-12 {
         return None;
     }
     let reach_local = (within / shrink) as f32;
@@ -214,11 +229,31 @@ fn triangle_distance(a: &[DVec3; 3], b: &[DVec3; 3]) -> (f64, DVec3, DVec3) {
     best
 }
 
+fn closest_on_segment(p: DVec3, u: DVec3, v: DVec3) -> DVec3 {
+    let uv = v - u;
+    let len2 = uv.length_squared();
+    if len2 <= 1e-24 {
+        u
+    } else {
+        u + uv * ((p - u).dot(uv) / len2).clamp(0.0, 1.0)
+    }
+}
+
 /// The point of triangle `t` nearest `p` (Ericson, Real-Time Collision
 /// Detection, 5.1.5).
 fn closest_on_triangle(p: DVec3, t: &[DVec3; 3]) -> DVec3 {
     let [a, b, c] = *t;
     let (ab, ac, ap) = (b - a, c - a, p - a);
+    if ab.cross(ac).length_squared() <= 1e-24 {
+        return [
+            closest_on_segment(p, a, b),
+            closest_on_segment(p, b, c),
+            closest_on_segment(p, c, a),
+        ]
+        .into_iter()
+        .min_by(|x, y| p.distance_squared(*x).total_cmp(&p.distance_squared(*y)))
+        .unwrap_or(a);
+    }
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
         return a;
@@ -229,7 +264,7 @@ fn closest_on_triangle(p: DVec3, t: &[DVec3; 3]) -> DVec3 {
         return b;
     }
     let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
         return a + ab * (d1 / (d1 - d3));
     }
     let cp = p - c;
@@ -238,15 +273,16 @@ fn closest_on_triangle(p: DVec3, t: &[DVec3; 3]) -> DVec3 {
         return c;
     }
     let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 > d6 {
         return a + ac * (d2 / (d2 - d6));
     }
     let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    let bc_denom = (d4 - d3) + (d5 - d6);
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 && bc_denom > 0.0 {
+        return b + (c - b) * ((d4 - d3) / bc_denom);
     }
     let denom = va + vb + vc;
-    if denom.abs() < 1e-300 {
+    if denom.abs() < 1e-30 {
         return a;
     }
     a + ab * (vb / denom) + ac * (vc / denom)
@@ -302,6 +338,9 @@ fn crossing(a: &[DVec3; 3], b: &[DVec3; 3]) -> bool {
     let eb = [b[1] - b[0], b[2] - b[1], b[0] - b[2]];
     let na = ea[0].cross(ea[1]);
     let nb = eb[0].cross(eb[1]);
+    if na.length_squared() < 1e-24 || nb.length_squared() < 1e-24 {
+        return false;
+    }
     let parallel =
         na.cross(nb).length_squared() <= 1e-12 * na.length_squared() * nb.length_squared();
     let unit = na.normalize_or_zero();
@@ -351,6 +390,8 @@ fn crossing(a: &[DVec3; 3], b: &[DVec3; 3]) -> bool {
 /// their boxes first.
 pub struct Obstacles {
     bodies: Vec<Body>,
+    /// Index into `bodies` for each non-empty BVH primitive.
+    indexed: Vec<usize>,
     /// A hierarchy over the bodies' boxes: each box is a "triangle" from
     /// its least corner to its greatest and back, whose bounds are the box.
     boxes: Bvh,
@@ -360,21 +401,21 @@ impl Obstacles {
     pub fn new(bodies: Vec<Body>) -> Self {
         let mut corners = Vec::with_capacity(bodies.len() * 2);
         let mut boxes = Vec::with_capacity(bodies.len());
-        for (i, body) in bodies.iter().enumerate() {
+        let mut indexed = Vec::with_capacity(bodies.len());
+        for (idx, body) in bodies.iter().enumerate() {
             let b = body.bounds();
-            let (lo, hi) = if b.is_empty() {
-                // Never met: a box nowhere.
-                (Vec3::splat(f32::MAX), Vec3::splat(f32::MAX))
-            } else {
-                (b.min, b.max)
-            };
-            corners.push(lo);
-            corners.push(hi);
-            let i = i as u32 * 2;
+            if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
+                continue;
+            }
+            let i = corners.len() as u32;
+            corners.push(b.min);
+            corners.push(b.max);
             boxes.push([i, i + 1, i]);
+            indexed.push(idx);
         }
         Self {
             boxes: Bvh::build(&corners, &boxes),
+            indexed,
             bodies,
         }
     }
@@ -396,11 +437,18 @@ impl Obstacles {
         within: f64,
         skip: impl Fn(u64) -> bool,
     ) -> Option<(u64, f64, DVec3, DVec3)> {
+        if !within.is_finite() || within < 0.0 {
+            return None;
+        }
+        let bounds = body.bounds();
+        if bounds.is_empty() {
+            return None;
+        }
         let mut near = Vec::new();
         self.boxes
-            .overlaps(&body.bounds().expanded(within as f32), &mut near);
+            .overlaps(&bounds.expanded(within as f32), &mut near);
         near.iter()
-            .map(|&i| &self.bodies[i as usize])
+            .filter_map(|&i| self.indexed.get(i as usize).map(|&b| &self.bodies[b]))
             .filter(|other| !skip(other.uid))
             .filter_map(|other| nearest(body, other, within).map(|(d, p, q)| (other.uid, d, p, q)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -409,11 +457,15 @@ impl Obstacles {
     /// Every obstacle `body` is in contact with, but those `skip` names:
     /// each by identity, with where they meet.
     pub fn contacts(&self, body: &Body, skip: impl Fn(u64) -> bool) -> Vec<(u64, DVec3)> {
+        let bounds = body.bounds();
+        if bounds.is_empty() {
+            return Vec::new();
+        }
         let mut near = Vec::new();
-        self.boxes.overlaps(&body.bounds(), &mut near);
+        self.boxes.overlaps(&bounds, &mut near);
         near.sort_unstable();
         near.iter()
-            .map(|&i| &self.bodies[i as usize])
+            .filter_map(|&i| self.indexed.get(i as usize).map(|&b| &self.bodies[b]))
             .filter(|other| !skip(other.uid))
             .filter_map(|other| contact(body, other).map(|at| (other.uid, at)))
             .collect()

@@ -245,12 +245,18 @@ impl Model {
             .filter(|uid| !newer.bodies.contains_key(uid))
             .copied()
             .collect();
-        diff.robots = newer
+        let mut robots: Vec<u64> = newer
             .robots
             .iter()
             .filter(|r| self.robot(r.root) != Some(*r))
             .map(|r| r.root)
             .collect();
+        for old in &self.robots {
+            if newer.robot(old.root).is_none() && !robots.contains(&old.root) {
+                robots.push(old.root);
+            }
+        }
+        diff.robots = robots;
         diff
     }
 }
@@ -294,11 +300,10 @@ pub fn robots(doc: &Document) -> Vec<Robot> {
         let mut tool: Option<(usize, u32, u64)> = None;
         // Depth first from the root, so a joint comes after the one it hangs from.
         let mut stack = vec![(root, 0u32)];
-        let mut seen = 0usize;
+        let mut visited = std::collections::BTreeSet::new();
         while let Some((at, depth)) = stack.pop() {
-            seen += 1;
-            if seen > doc.object_count() {
-                break;
+            if !visited.insert(at) {
+                continue;
             }
             let Some(o) = doc.object(at) else { continue };
             let mut below = depth;

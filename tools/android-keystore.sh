@@ -6,6 +6,11 @@
 #   ./tools/android-keystore.sh            generate ~/.config/kynex/kynex-release.jks
 #   ./tools/android-keystore.sh --github   also upload KYNEX_KEYSTORE_* secrets via gh
 set -eu
+umask 077
+
+quote_sh() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 
 DIR="${KYNEX_KEYSTORE_DIR:-$HOME/.config/kynex}"
 JKS="${KYNEX_KEYSTORE:-$DIR/kynex-release.jks}"
@@ -31,12 +36,12 @@ if [ ! -f "$JKS" ]; then
     -keypass "$KYNEX_KEY_PASSWORD" \
     -dname "CN=KYNEX, OU=Factory Simulation, O=SMIC, C=KR"
   chmod 600 "$JKS"
-  cat >"$ENV_FILE" <<EOF
-export KYNEX_KEYSTORE="$JKS"
-export KYNEX_KEYSTORE_PASSWORD="$KYNEX_KEYSTORE_PASSWORD"
-export KYNEX_KEY_ALIAS="$ALIAS"
-export KYNEX_KEY_PASSWORD="$KYNEX_KEY_PASSWORD"
-EOF
+  {
+    printf 'export KYNEX_KEYSTORE=%s\n' "$(quote_sh "$JKS")"
+    printf 'export KYNEX_KEYSTORE_PASSWORD=%s\n' "$(quote_sh "$KYNEX_KEYSTORE_PASSWORD")"
+    printf 'export KYNEX_KEY_ALIAS=%s\n' "$(quote_sh "$ALIAS")"
+    printf 'export KYNEX_KEY_PASSWORD=%s\n' "$(quote_sh "$KYNEX_KEY_PASSWORD")"
+  } >"$ENV_FILE"
   chmod 600 "$ENV_FILE"
   echo "Created keystore: $JKS"
   echo "Saved credentials: $ENV_FILE (back up both files safely!)"

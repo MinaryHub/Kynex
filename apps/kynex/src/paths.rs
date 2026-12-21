@@ -15,12 +15,16 @@ const OLD_PROJECT: &str = "kynex-project.json";
 /// How many recent projects are kept.
 const RECENT: usize = 10;
 
+fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 /// KYNEX's own settings for this user.
 pub fn app_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+    let base = non_empty_env("APPDATA")
+        .or_else(|| non_empty_env("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| non_empty_env("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("kynex")
 }
@@ -28,11 +32,11 @@ pub fn app_dir() -> PathBuf {
 /// Where projects are made, opened and listed: `KYNEX` in the user's
 /// documents, or `KYNEX_PROJECTS` if set.
 pub fn projects_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("KYNEX_PROJECTS") {
+    if let Some(dir) = non_empty_env("KYNEX_PROJECTS") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+    let home = non_empty_env("USERPROFILE")
+        .or_else(|| non_empty_env("HOME"))
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     home.join("Documents").join("KYNEX")
 }
@@ -91,25 +95,35 @@ pub fn keep_ai_settings(settings: &serde_json::Value) -> Result<(), String> {
     let dir = app_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join("ai.json");
+    let tmp = dir.join(format!("ai.json.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(settings).unwrap_or_default();
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&file)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
         f.write_all(text.as_bytes())
-            .map_err(|e| format!("{}: {e}", file.display()))
+            .and_then(|()| f.flush())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("{}: {e}", tmp.display())
+            })?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     }
+    std::fs::rename(&tmp, &file).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", file.display())
+    })
 }
 
 /// Project `file` held for this KYNEX: two writing one file would undo each

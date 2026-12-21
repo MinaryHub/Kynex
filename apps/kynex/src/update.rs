@@ -238,19 +238,39 @@ fn updates_dir() -> PathBuf {
     crate::paths::app_dir().join("updates")
 }
 
+fn split_helper_spec(spec: &str) -> (&str, Option<&str>) {
+    let mut parts = spec.splitn(3, ':');
+    let Some(host) = parts.next() else {
+        return (spec, None);
+    };
+    let Some(port) = parts.next() else {
+        return (spec, None);
+    };
+    let addr_len = host.len() + 1 + port.len();
+    match parts.next() {
+        Some(tok) if !tok.is_empty() => (&spec[..addr_len], Some(tok)),
+        _ => (spec, None),
+    }
+}
+
 /// Loopback HTTPS helper supplied by the Android host (`MainActivity`), where
 /// `curl` is not part of the OS sandbox.
-fn fetch_via_helper(addr: &str, url: &str, path: &Path, seconds: u32) -> Result<(), String> {
+fn fetch_via_helper(spec: &str, url: &str, path: &Path, seconds: u32) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
 
+    let (addr, token) = split_helper_spec(spec);
     let timeout = Duration::from_secs(u64::from(seconds).max(30));
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| format!("네트워크 도우미에 연결하지 못했습니다: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    let req = match token {
+        Some(tok) => format!("AUTH {tok} GET {seconds} {url}\n"),
+        None => format!("{seconds} {url}\n"),
+    };
     stream
-        .write_all(format!("{seconds} {url}\n").as_bytes())
+        .write_all(req.as_bytes())
         .and_then(|()| stream.flush())
         .map_err(|e| format!("내려받기 요청을 보내지 못했습니다: {e}"))?;
 
@@ -548,7 +568,12 @@ fn start_again(exe: &Path) -> Result<(), String> {
 /// with none anyway.
 #[cfg(windows)]
 fn command_line(exe: &Path) -> String {
-    let mut line = format!("\"{}\"", exe.display().to_string().replace('"', ""));
+    let safe_exe = exe
+        .display()
+        .to_string()
+        .replace('"', "")
+        .replace('%', "%%");
+    let mut line = format!("\"{safe_exe}\"");
     let args = own_args();
     let plain = args
         .iter()
@@ -614,25 +639,37 @@ pub fn relaunched() -> bool {
 #[cfg(windows)]
 fn run_setup(file: &Path, exe: &Path, relaunch: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    if !file.is_file() {
+        return Err(format!("설치 파일이 없습니다: {}", file.display()));
+    }
     let dir = exe.parent();
     let scope = if dir.is_some_and(writable) {
         " /CURRENTUSER"
     } else {
-        ""
+        " /ALLUSERS"
     };
     let dir_arg = dir
-        .map(|d| format!(" /DIR=\"{}\"", d.display().to_string().replace('"', "")))
+        .map(|d| {
+            format!(
+                " /DIR=\"{}\"",
+                d.display().to_string().replace('"', "").replace('%', "%%")
+            )
+        })
         .unwrap_or_default();
+    let safe_file = file
+        .display()
+        .to_string()
+        .replace('"', "")
+        .replace('%', "%%");
     let mut line = format!(
-        "ping -n 2 127.0.0.1 >nul & \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-{scope}{dir_arg}",
-        file.display().to_string().replace('"', "")
+        "ping -n 2 127.0.0.1 >nul & \"{safe_file}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-{scope}{dir_arg}",
     );
     if relaunch {
         line.push_str(" & start \"\" ");
         line.push_str(&command_line(exe));
     }
     let mut cmd = Command::new("cmd");
-    cmd.raw_arg("/S /C \"")
+    cmd.raw_arg("/D /V:OFF /S /C \"")
         .raw_arg(&line)
         .raw_arg("\"")
         .env(RELAUNCHED, PORT.load(Ordering::Relaxed).to_string());
@@ -661,6 +698,7 @@ fn replace_programs(file: &Path, dir: &Path) -> Result<(), String> {
     if !found.iter().any(|(n, _)| n == names[0]) {
         return Err("릴리스 파일에 kynex가 없습니다".into());
     }
+    let mut staged: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for (name, bytes) in found {
         let target = dir.join(&name);
         // Only the programs that are here: none added beside them.
@@ -668,7 +706,12 @@ fn replace_programs(file: &Path, dir: &Path) -> Result<(), String> {
             continue;
         }
         let new = dir.join(format!("{name}.new"));
-        std::fs::write(&new, &bytes).map_err(|e| format!("{}: {e}", new.display()))?;
+        if let Err(e) = std::fs::write(&new, &bytes) {
+            for (_, n, _) in &staged {
+                let _ = std::fs::remove_file(n);
+            }
+            return Err(format!("{}: {e}", new.display()));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -682,14 +725,46 @@ fn replace_programs(file: &Path, dir: &Path) -> Result<(), String> {
                 .arg(&new)
                 .output();
         }
-        if (cfg!(windows) || cfg!(target_os = "macos")) && target.exists() {
+        staged.push((name, new, target));
+    }
+    let mut applied: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (name, new, target) in &staged {
+        let moved_old = if (cfg!(windows) || cfg!(target_os = "macos")) && target.exists() {
             let old = dir.join(format!("{name}.old"));
             let _ = std::fs::remove_file(&old);
-            std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+            if let Err(e) = std::fs::rename(target, &old) {
+                rollback_programs(&applied, &staged);
+                return Err(format!("{}: {e}", target.display()));
+            }
+            Some(old)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(new, target) {
+            if let Some(ref old) = moved_old {
+                let _ = std::fs::rename(old, target);
+            }
+            rollback_programs(&applied, &staged);
+            return Err(format!("{}: {e}", target.display()));
         }
-        std::fs::rename(&new, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+        applied.push((target.clone(), moved_old));
     }
     Ok(())
+}
+
+fn rollback_programs(
+    applied: &[(PathBuf, Option<PathBuf>)],
+    staged: &[(String, PathBuf, PathBuf)],
+) {
+    for (target, old) in applied.iter().rev() {
+        if let Some(old_path) = old {
+            let _ = std::fs::remove_file(target);
+            let _ = std::fs::rename(old_path, target);
+        }
+    }
+    for (_, new_path, _) in staged {
+        let _ = std::fs::remove_file(new_path);
+    }
 }
 
 /// The files named `names` anywhere in the archive `file`: each name and
@@ -703,6 +778,9 @@ fn unpack(file: &Path, names: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String>
         let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("zip: {e}"))?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| format!("zip: {e}"))?;
+            if !entry.is_file() {
+                continue;
+            }
             let base = entry
                 .name()
                 .rsplit(['/', '\\'])
@@ -723,7 +801,7 @@ fn unpack(file: &Path, names: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String>
         let _ = std::fs::remove_dir_all(&into);
         std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
         let status = Command::new("tar")
-            .arg("-xzf")
+            .arg("-xzof")
             .arg(file)
             .arg("-C")
             .arg(&into)
@@ -736,11 +814,17 @@ fn unpack(file: &Path, names: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String>
         let mut stack = vec![into.clone()];
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = e.path();
                 let base = e.file_name().to_string_lossy().into_owned();
-                if p.is_dir() {
+                if ft.is_dir() {
                     stack.push(p);
-                } else if names.contains(&base.as_str()) {
+                } else if ft.is_file() && names.contains(&base.as_str()) {
                     out.push((base, std::fs::read(&p).map_err(|e| e.to_string())?));
                 }
             }
@@ -931,6 +1015,10 @@ impl Updater {
             }
             i.busy = true;
         }
+        self.look_claimed(fetch);
+    }
+
+    fn look_claimed(&self, fetch: bool) {
         self.set(State::Checking);
         let kind = self.inner.lock().map(|i| i.kind).unwrap_or(Kind::Manual);
         let state = match latest(kind) {
@@ -965,28 +1053,48 @@ impl Updater {
         if !local {
             return json!({ "ok": false, "error": "업데이트는 KYNEX를 실행한 컴퓨터에서만 할 수 있습니다" });
         }
-        let (kind, busy) = match self.inner.lock() {
-            Ok(i) => (i.kind, i.busy),
+        let kind = match self.inner.lock() {
+            Ok(i) => i.kind,
             Err(_) => return json!({ "ok": false, "error": "update" }),
         };
         match body["action"].as_str().unwrap_or("") {
             "auto" => {
                 let on = body["on"].as_bool().unwrap_or(true);
                 set_auto(on);
+                let mut should_fetch = false;
                 if let Ok(mut i) = self.inner.lock() {
                     i.auto = on;
+                    if on
+                        && !i.busy
+                        && enabled()
+                        && i.kind.installs()
+                        && matches!(i.state, State::Available | State::Idle)
+                    {
+                        i.busy = true;
+                        should_fetch = true;
+                    }
                 }
                 self.tell();
+                if should_fetch {
+                    let me = self.clone();
+                    std::thread::spawn(move || me.look_claimed(true));
+                }
                 json!({ "ok": true })
             }
             "check" => {
                 if kind == Kind::Dev {
                     return json!({ "ok": false, "error": "개발 빌드는 업데이트를 찾지 않습니다" });
                 }
-                if !busy {
+                let mut fetch_to_run = None;
+                if let Ok(mut i) = self.inner.lock() {
+                    if !i.busy {
+                        i.busy = true;
+                        fetch_to_run = Some(i.auto);
+                    }
+                }
+                if let Some(fetch) = fetch_to_run {
                     let me = self.clone();
-                    let fetch = self.inner.lock().map(|i| i.auto).unwrap_or(false);
-                    std::thread::spawn(move || me.look(fetch));
+                    std::thread::spawn(move || me.look_claimed(fetch));
                 }
                 json!({ "ok": true })
             }
@@ -1038,16 +1146,31 @@ impl Updater {
                 Err(e) => return self.set(State::Failed(e)),
             }
         }
-        let (path, kind) = match ready {
-            (State::Ready(path), _, kind) => (path, kind),
-            (_, Some(release), kind) if current().is_some_and(|now| release.version > now) => {
+        let kind = ready.2;
+        let Some(release) = ready.1 else {
+            return self.set(State::Failed("설치할 새 버전이 없습니다".into()));
+        };
+        if !current().is_some_and(|now| release.version > now) {
+            return self.set(State::Failed("설치할 새 버전이 없습니다".into()));
+        }
+        let verified_ready = match &ready.0 {
+            State::Ready(path) => release.asset.as_ref().and_then(|asset| {
+                let sha = resolve_sha256(&release, asset);
+                verify(path, asset.size, sha.as_deref())
+                    .ok()
+                    .map(|()| path.clone())
+            }),
+            _ => None,
+        };
+        let path = match verified_ready {
+            Some(path) => path,
+            None => {
                 self.set(State::Downloading);
                 match download(&release, kind) {
-                    Ok(path) => (path, kind),
+                    Ok(path) => path,
                     Err(e) => return self.set(State::Failed(e)),
                 }
             }
-            _ => return self.set(State::Failed("설치할 새 버전이 없습니다".into())),
         };
         self.set(State::Installing);
         let why = install_and_exit(&path, kind, true, true);

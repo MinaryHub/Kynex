@@ -30,7 +30,14 @@ struct Lane {
     name: String,
     group: &'static str,
     spans: Vec<Span>,
+    archived_cuts: usize,
+    archived_totals: Vec<(&'static str, f64)>,
 }
+
+/// Maximum recent spans kept per lane in JSON broadcasts; older spans fold
+/// into `archived_cuts` and `archived_totals` so long 300x runs never grow
+/// unbounded in memory while KPI totals remain exact.
+const MAX_LANE_SPANS: usize = 4096;
 
 /// The record of a run, from when it started.
 #[derive(Debug, Default)]
@@ -79,6 +86,8 @@ impl Timeline {
                         name: n.name,
                         group: n.group,
                         spans: Vec::new(),
+                        archived_cuts: 0,
+                        archived_totals: Vec::new(),
                     });
                     self.lanes.last_mut().unwrap()
                 }
@@ -92,6 +101,23 @@ impl Timeline {
                         to: time,
                         activity: n.activity,
                     });
+                    if lane.spans.len() > MAX_LANE_SPANS {
+                        let drop_n = MAX_LANE_SPANS / 2;
+                        for old in lane.spans.drain(..drop_n) {
+                            if old.activity == CUTTING {
+                                lane.archived_cuts += 1;
+                            }
+                            let d = old.to - old.from;
+                            match lane
+                                .archived_totals
+                                .iter_mut()
+                                .find(|(a, _)| *a == old.activity)
+                            {
+                                Some((_, t)) => *t += d,
+                                None => lane.archived_totals.push((old.activity, d)),
+                            }
+                        }
+                    }
                 }
                 None => lane.spans.push(Span {
                     // A lane first seen late was doing this since the start.
@@ -113,14 +139,20 @@ impl Timeline {
     pub fn parts_made(&self) -> usize {
         self.lanes
             .iter()
-            .flat_map(|l| l.spans.iter().enumerate().map(move |(i, s)| (l, i, s)))
-            .filter(|(l, i, s)| s.activity == CUTTING && *i + 1 < l.spans.len())
-            .count()
+            .map(|l| {
+                l.archived_cuts
+                    + l.spans
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, s)| s.activity == CUTTING && *i + 1 < l.spans.len())
+                        .count()
+            })
+            .sum()
     }
 
     /// Each lane's seconds per activity.
     fn totals(lane: &Lane) -> Vec<(&'static str, f64)> {
-        let mut out: Vec<(&'static str, f64)> = Vec::new();
+        let mut out = lane.archived_totals.clone();
         for s in &lane.spans {
             let d = s.to - s.from;
             match out.iter_mut().find(|(a, _)| *a == s.activity) {

@@ -220,9 +220,10 @@ impl Kinematics {
         let mut worlds: Vec<DAffine3> = Vec::new();
         let mut joints: Vec<(usize, Joint, f64, String)> = Vec::new();
         let mut stack: Vec<(ObjectId, Option<usize>)> = vec![(root_id, None)];
+        let mut visited: HashSet<ObjectId> = HashSet::new();
         while let Some((id, parent)) = stack.pop() {
-            if nodes.len() > doc.object_count() {
-                break;
+            if !visited.insert(id) {
+                continue;
             }
             let Some(object) = doc.object(id) else {
                 continue;
@@ -369,14 +370,20 @@ impl Kinematics {
             .collect()
     }
 
-    fn value(drive: Drive, q: &[f64]) -> f64 {
+    fn value(&self, drive: Drive, q: &[f64]) -> f64 {
+        let at = |i: usize| {
+            q.get(i)
+                .copied()
+                .or_else(|| self.current.get(i).copied())
+                .unwrap_or(0.0)
+        };
         match drive {
-            Drive::Var(i) => q[i],
+            Drive::Var(i) => at(i),
             Drive::Mimic {
                 var,
                 multiplier,
                 offset,
-            } => multiplier * q[var] + offset,
+            } => multiplier * at(var) + offset,
             Drive::Held(v) => v,
         }
     }
@@ -389,7 +396,7 @@ impl Kinematics {
             world.push(match &node.motion {
                 Motion::Fixed => base,
                 Motion::Joint { joint, drive } => {
-                    base * joint.place(Self::value(*drive, q)).to_affine()
+                    base * joint.place(self.value(*drive, q)).to_affine()
                 }
             });
         }
@@ -491,12 +498,12 @@ impl Kinematics {
             let start: Vec<f64> = self
                 .vars
                 .iter()
-                .zip(seed)
                 .enumerate()
-                .map(|(i, (var, s))| {
+                .map(|(i, var)| {
+                    let s = seed.get(i).copied().unwrap_or(self.current[i]);
                     let u = next_unit(&mut rng);
                     if i < opts.held {
-                        *s
+                        s
                     } else if var.limited() {
                         var.lower + u * (var.upper - var.lower)
                     } else if var.kind.slides() {
@@ -522,6 +529,19 @@ impl Kinematics {
             .enumerate()
             .map(|(i, var)| var.clamp(seed.get(i).copied().unwrap_or(self.current[i])))
             .collect();
+        if !goal.position.is_finite()
+            || goal
+                .rotation
+                .is_some_and(|r| !r.is_finite() || r.length_squared() <= 1e-24)
+        {
+            return Solution {
+                positions: q,
+                position_error: f64::INFINITY,
+                rotation_error: 0.0,
+                reached: false,
+                iterations: 0,
+            };
+        }
         let rows = if goal.rotation.is_some() { 6 } else { 3 };
         let w = opts.rotation_weight;
         let mut best: Option<Solution> = None;
@@ -618,7 +638,7 @@ impl Kinematics {
             let Some(object) = ids.get(&node.uid).and_then(|id| doc.object_mut(*id)) else {
                 continue;
             };
-            let placed = joint.place(Self::value(*drive, q));
+            let placed = joint.place(self.value(*drive, q));
             if object.transform != placed {
                 object.transform = placed;
                 changed.push(Uid::from_raw(node.uid));
@@ -636,13 +656,18 @@ fn error(pose: &DAffine3, goal: &Goal) -> (DVec3, DVec3) {
     let dr = match goal.rotation {
         None => DVec3::ZERO,
         Some(want) => {
-            let mut turn = (want * rotation.inverse()).normalize();
-            // The short way round.
-            if turn.w < 0.0 {
-                turn = -turn;
+            let raw = want * rotation.inverse();
+            if raw.length_squared() <= 1e-24 {
+                DVec3::ZERO
+            } else {
+                let mut turn = raw.normalize();
+                // The short way round.
+                if turn.w < 0.0 {
+                    turn = -turn;
+                }
+                let (axis, angle) = turn.to_axis_angle();
+                axis * angle
             }
-            let (axis, angle) = turn.to_axis_angle();
-            axis * angle
         }
     };
     (dp, dr)

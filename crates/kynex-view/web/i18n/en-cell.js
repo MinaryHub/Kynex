@@ -390,4 +390,5 @@ export default {
   '"{name}"의 역할·공정 설정을 복사했습니다': 'Copied role and settings from "{name}"',
   '먼저 설비의 설정 복사를 누르세요': 'Click Copy settings on an equipment item first',
   '설비 {n}개에 역할·공정 설정을 붙여넣었습니다': 'Pasted role and settings onto {n} equipment item(s)',
+  '선택한 대상에는 이 역할을 붙여넣을 수 없습니다': 'Cannot paste this role onto the selected target(s)',
 };

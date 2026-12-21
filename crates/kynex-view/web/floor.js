@@ -11,7 +11,7 @@ const t = tFor('page');
 const FIELDS = ['width', 'x', 'y', 'yaw', 'opacity'];
 
 export class FloorPanel {
-  // ctx: { scene, toast, redraw(), frame(box) }
+  // ctx: { scene, toast, redraw(), frame(box), refuseWhileRunning?(), onModeStart?(mode), onCalibrateChange?(on) }
   constructor(ctx) {
     this.ctx = ctx;
     this.panel = document.getElementById('floor-panel');
@@ -19,9 +19,13 @@ export class FloorPanel {
     this.mesh = null;
     this.image = null;
     this.file = document.getElementById('floor-file');
-    document.getElementById('floor-load').addEventListener('click', () => this.file.click());
+    document.getElementById('floor-load').addEventListener('click', () => {
+      if (this.ctx.refuseWhileRunning?.()) return;
+      this.file.click();
+    });
     this.file.addEventListener('change', () => this.load());
     document.getElementById('floor-clear').addEventListener('click', async () => {
+      if (this.ctx.refuseWhileRunning?.()) return;
       if (!confirm(t('부지 도면을 지웁니다.'))) return;
       await this.send({ op: 'floor', action: 'clear' });
     });
@@ -44,18 +48,23 @@ export class FloorPanel {
   }
 
   startCalibrate() {
+    if (this.ctx.refuseWhileRunning?.()) return;
     if (!this.state.image) return this.ctx.toast(t('먼저 도면 이미지를 불러오세요'));
+    this.ctx.onModeStart?.('calibrate');
     this.calPoints = [];
     this.clearCalMarks();
     this.calBtn?.classList.add('on');
     this.panel.hidden = true;
+    this.ctx.onCalibrateChange?.(true);
     this.ctx.toast(t('2점 거리 맞춤: 도면 위의 첫 번째 기준점을 누르세요 (Esc: 취소)'));
   }
 
   stopCalibrate() {
+    if (!this.calibrating()) return;
     this.calPoints = null;
     this.clearCalMarks();
     this.calBtn?.classList.remove('on');
+    this.ctx.onCalibrateChange?.(false);
     this.ctx.redraw();
   }
 
@@ -69,6 +78,10 @@ export class FloorPanel {
 
   pickPoint(worldPt) {
     if (!this.calibrating() || !worldPt) return false;
+    if (this.ctx.refuseWhileRunning?.()) {
+      this.stopCalibrate();
+      return true;
+    }
     const pt = new THREE.Vector3(worldPt.x, worldPt.y, 0.02);
     this.calPoints.push(pt);
     const dot = new THREE.Mesh(
@@ -100,7 +113,7 @@ export class FloorPanel {
       measured.toFixed(2),
     );
     this.stopCalibrate();
-    if (raw == null) return true;
+    if (raw == null || this.ctx.refuseWhileRunning?.()) return true;
     const real = Number(raw.trim());
     if (!Number.isFinite(real) || real <= 0) {
       this.ctx.toast(t('0보다 큰 거리(m)를 입력하세요'));
@@ -134,7 +147,7 @@ export class FloorPanel {
   async load() {
     const file = this.file.files?.[0];
     this.file.value = '';
-    if (!file) return;
+    if (!file || this.ctx.refuseWhileRunning?.()) return;
     if (file.size > 8 * 1024 * 1024) return this.ctx.toast(t('도면 이미지는 8 MB까지입니다'));
     try {
       const response = await fetch(`/import?as=floor&name=${encodeURIComponent(file.name)}`, {
@@ -152,6 +165,10 @@ export class FloorPanel {
   }
 
   place() {
+    if (this.ctx.refuseWhileRunning?.()) {
+      this.setState(this.state);
+      return;
+    }
     const v = (k) => Number(document.getElementById(`floor-${k}`).value);
     const req = { op: 'floor', action: 'set' };
     for (const k of FIELDS) {
@@ -163,9 +180,10 @@ export class FloorPanel {
 
   // The `floor` event.
   setState(state) {
+    const prevImage = this.state?.image;
     this.state = state;
     const has = !!state.image;
-    if (!has && this.calibrating()) this.stopCalibrate();
+    if ((!has || (prevImage && prevImage !== state.image)) && this.calibrating()) this.stopCalibrate();
     document.getElementById('floor-fields').hidden = !has;
     document.getElementById('floor-clear').hidden = !has;
     document.getElementById('floor-load').textContent = has ? t('다른 도면 불러오기') : t('도면 이미지 불러오기');
@@ -189,20 +207,22 @@ export class FloorPanel {
   draw() {
     const s = this.state;
     if (!s.image) {
+      this.image = null;
       if (this.mesh) {
         this.ctx.scene.remove(this.mesh);
         this.mesh.geometry.dispose();
         this.mesh.material.map?.dispose();
         this.mesh.material.dispose();
         this.mesh = null;
-        this.image = null;
       }
       this.ctx.redraw();
       return;
     }
     const lay = (texture) => {
+      const cur = this.state;
+      if (!cur?.image) return;
       const img = texture.image;
-      const h = (s.width * img.height) / Math.max(1, img.width);
+      const h = (cur.width * img.height) / Math.max(1, img.width);
       if (!this.mesh) {
         const material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false });
         this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
@@ -214,10 +234,10 @@ export class FloorPanel {
         this.mesh.material.map = texture;
         this.mesh.material.needsUpdate = true;
       }
-      this.mesh.scale.set(s.width, h, 1);
-      this.mesh.position.set(s.x, s.y, -0.002);
-      this.mesh.rotation.set(0, 0, (s.yaw * Math.PI) / 180);
-      this.mesh.material.opacity = s.opacity;
+      this.mesh.scale.set(cur.width, h, 1);
+      this.mesh.position.set(cur.x, cur.y, -0.002);
+      this.mesh.rotation.set(0, 0, (cur.yaw * Math.PI) / 180);
+      this.mesh.material.opacity = cur.opacity;
       this.ctx.redraw();
       if (this.framePending) {
         this.framePending = false;
@@ -228,8 +248,13 @@ export class FloorPanel {
       lay(this.mesh.material.map);
       return;
     }
-    this.image = s.image;
-    new THREE.TextureLoader().load(s.image, (texture) => {
+    const wanted = s.image;
+    this.image = wanted;
+    new THREE.TextureLoader().load(wanted, (texture) => {
+      if (this.state?.image !== wanted) {
+        texture.dispose();
+        return;
+      }
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.anisotropy = 8;
       lay(texture);

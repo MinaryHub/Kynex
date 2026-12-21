@@ -4,6 +4,7 @@
 // 2. 1-Click Robot Pick & Place / Machine-Tending Auto-Teach Wizard
 // 3. Ctrl+K / Cmd+K Quick Command & Equipment Launcher Palette
 
+import { STRUCTURE } from './cell.js';
 import { tFor, tr } from './i18n.js';
 import { post } from './ui.js';
 
@@ -57,7 +58,7 @@ const TENDING_MACHINES = [
 
 export class ConvenienceHub {
   // ctx: { libraryPanel, cellPanel, robotPanel, floorPanel, tablePanel,
-  //        running(), refuseWhileRunning(), select(uid, opts), frame(target),
+  //        running(), refuseWhileRunning(), select(uid, opts), frame(target), frameRoots?(roots),
   //        cameraTarget(), actions(), escapeHtml, toast }
   constructor(ctx) {
     this.ctx = ctx;
@@ -175,7 +176,12 @@ export class ConvenienceHub {
 
   async runWizard() {
     if (this.ctx.refuseWhileRunning()) return;
-    const val = (id, def) => Number(this.wizardModal.querySelector(`#${id}`)?.value ?? def);
+    const val = (id, def) => {
+      const raw = this.wizardModal.querySelector(`#${id}`)?.value;
+      if (raw == null || String(raw).trim() === '') return def;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : def;
+    };
     const str = (id, def) => this.wizardModal.querySelector(`#${id}`)?.value ?? def;
     const chk = (id, def = true) => this.wizardModal.querySelector(`#${id}`)?.checked ?? def;
 
@@ -216,7 +222,7 @@ export class ConvenienceHub {
       this.ctx.toast(t('표준 구성을 생성했습니다 (설비 {n}개){extra}', { n: roots.length, extra }));
       if (roots.length) {
         this.ctx.libraryPanel.selectWhenHere(roots);
-        setTimeout(() => this.ctx.frame(), 180);
+        setTimeout(() => (this.ctx.frameRoots ? this.ctx.frameRoots(roots) : this.ctx.frame()), 180);
       }
     } catch (err) {
       this.ctx.toast(err.message);
@@ -268,16 +274,20 @@ export class ConvenienceHub {
     this.teachRobot = r;
     this.closeAll();
 
-    const { escapeHtml, cellPanel, libraryPanel } = this.ctx;
+    const { escapeHtml, cellPanel, libraryPanel, robotPanel } = this.ctx;
     this.teachModal.querySelector('#at-robot-name').textContent = tr(r.name);
     const comps = cellPanel.cell.components ?? [];
+    const robotRoots = new Set((robotPanel.robots ?? []).map((rb) => String(rb.root)));
 
     const places = [];
     const seen = new Set();
-    const pushPlace = (uid, kindLabel, name, kind) => {
+    const seenItemRoots = new Set();
+    const pushPlace = (uid, kindLabel, displayName, kind) => {
       if (!uid || seen.has(String(uid))) return;
       seen.add(String(uid));
-      places.push({ uid: String(uid), label: `[${kindLabel}] ${tr(name)}`, kind });
+      const item = libraryPanel.itemOf(uid);
+      if (item?.root != null) seenItemRoots.add(String(item.root));
+      places.push({ uid: String(uid), label: `[${kindLabel}] ${displayName}`, kind });
     };
     const kindNames = {
       infeed: t('투입대'),
@@ -291,13 +301,17 @@ export class ConvenienceHub {
       molder: t('사출기'),
     };
     for (const c of comps) {
-      if (kindNames[c.kind]) pushPlace(c.object, kindNames[c.kind], c.name, c.kind);
+      if (!kindNames[c.kind]) continue;
+      if (robotRoots.has(String(c.object))) continue;
+      pushPlace(c.object, kindNames[c.kind], cellPanel.nameOf(c.object), c.kind);
     }
     for (const item of libraryPanel.library.items ?? []) {
-      if (String(item.root) === String(r.root)) continue;
-      if (!places.some((p) => p.label.endsWith(tr(item.name)))) {
-        pushPlace(item.root, t('설비'), item.name, 'item');
-      }
+      const rootStr = String(item.root);
+      if (robotRoots.has(rootStr) || seenItemRoots.has(rootStr)) continue;
+      if (STRUCTURE.has(item.template) || item.template === 'operator' || item.template === 'amr' || cellPanel.isRobot(item.root) || cellPanel.isAmr(item.root)) continue;
+      const tpl = libraryPanel.library.templates?.find((tp) => tp.key === item.template);
+      if (tpl?.group === '로봇') continue;
+      pushPlace(item.root, t('설비'), tr(item.name), 'item');
     }
 
     const machines = comps.filter((c) => c.kind === 'cnc' || c.kind === 'molder');
@@ -314,7 +328,7 @@ export class ConvenienceHub {
     const srcOpts = places.map((p) => `<option value="${escapeHtml(p.uid)}"${p.uid === defSrc?.uid ? ' selected' : ''}>${escapeHtml(p.label)}</option>`).join('');
     const dstOpts = places.map((p) => `<option value="${escapeHtml(p.uid)}"${p.uid === defDst?.uid ? ' selected' : ''}>${escapeHtml(p.label)}</option>`).join('');
     const machOpts = `<option value="">${escapeHtml(t('없음 (단순 Pick & Place)'))}</option>` +
-      machines.map((m) => `<option value="${escapeHtml(String(m.object))}"${String(m.object) === String(defMach) ? ' selected' : ''}>[${m.kind === 'cnc' ? 'CNC' : escapeHtml(t('사출기'))}] ${escapeHtml(tr(m.name))}</option>`).join('');
+      machines.map((m) => `<option value="${escapeHtml(String(m.object))}"${String(m.object) === String(defMach) ? ' selected' : ''}>[${m.kind === 'cnc' ? 'CNC' : escapeHtml(t('사출기'))}] ${escapeHtml(cellPanel.nameOf(m.object))}</option>`).join('');
 
     this.teachModal.querySelector('#at-form').innerHTML = `
       <label class="insp-field">${t('공급 (집을 곳)')}<select id="at-source">${srcOpts}</select></label>
@@ -332,11 +346,28 @@ export class ConvenienceHub {
     const source = this.teachModal.querySelector('#at-source')?.value;
     const machine = this.teachModal.querySelector('#at-machine')?.value;
     const target = this.teachModal.querySelector('#at-target')?.value;
-    const approachMm = Number(this.teachModal.querySelector('#at-approach')?.value || 150);
+    const rawApproach = this.teachModal.querySelector('#at-approach')?.value;
+    const parsedApproach = rawApproach != null && String(rawApproach).trim() !== '' ? Number(rawApproach) : 150;
+    const approachMm = Number.isFinite(parsedApproach) ? parsedApproach : 150;
     const clear = !!this.teachModal.querySelector('#at-clear')?.checked;
     const close = !!this.teachModal.querySelector('#at-close')?.checked;
     if (!source || !target) {
       this.ctx.toast(t('공급 설비와 배출 설비를 선택하세요'));
+      return;
+    }
+    const samePlace = (a, b) => {
+      if (!a || !b) return false;
+      if (String(a) === String(b)) return true;
+      const ia = this.ctx.libraryPanel.itemOf(a)?.root;
+      const ib = this.ctx.libraryPanel.itemOf(b)?.root;
+      return ia != null && ib != null && String(ia) === String(ib);
+    };
+    if (samePlace(source, target)) {
+      this.ctx.toast(t('공급 설비와 배출 설비는 서로 다른 설비여야 합니다'));
+      return;
+    }
+    if (machine && (samePlace(machine, source) || samePlace(machine, target))) {
+      this.ctx.toast(t('가공 설비는 공급·배출 설비와 다른 설비여야 합니다'));
       return;
     }
     const btn = this.teachModal.querySelector('#at-run');

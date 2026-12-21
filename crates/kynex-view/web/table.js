@@ -3,7 +3,7 @@
 // fleets, with CSV export/import and fleet-wide AMR tuning.
 
 import { tFor, tr } from './i18n.js';
-import { post } from './ui.js';
+import { post, saveBlob } from './ui.js';
 import { csvText } from './stats.js';
 
 const t = tFor('panels');
@@ -33,7 +33,7 @@ const KIND_NAMES = {
   source: t('소재 공급'),
   station: t('스테이션'),
   buffer: t('버퍼'),
-  sink: t('배출'),
+  sink: t('배출 (Sink)'),
   conveyor: t('컨베이어'),
   amr: 'AMR',
   amr_stop: t('AMR 정지'),
@@ -53,9 +53,9 @@ const COLUMNS = {
     { key: 'scrap', label: t('불량(%)'), scale: 100, step: 0.5 },
     { key: 'crew', label: t('작업자'), scale: 1, choices: CREW_OPTS },
     { key: 'holds', label: t('동시투입'), scale: 1, step: 1 },
-    { key: 'capacity', label: t('대기'), scale: 1, step: 1 },
-    { key: 'takes', label: t('투입'), scale: 1, step: 1 },
-    { key: 'makes', label: t('배출'), scale: 1, step: 1 },
+    { key: 'capacity', label: t('대기 자리'), scale: 1, step: 1 },
+    { key: 'takes', label: t('투입 수'), scale: 1, step: 1 },
+    { key: 'makes', label: t('배출 수'), scale: 1, step: 1 },
     { key: '_price', label: t('투자비(만원)'), scale: 1, step: 100 },
   ],
   flow: [
@@ -148,7 +148,7 @@ export class TablePanel {
       }
       const uid = el.dataset.uid;
       const key = el.dataset.key;
-      if (!uid || !key) return;
+      if (!uid || !key || String(el.value).trim() === '') return;
       const v = Number(el.value);
       if (!Number.isFinite(v)) return;
       const scale = Number(el.dataset.scale || 1);
@@ -177,6 +177,12 @@ export class TablePanel {
       fileInput.value = '';
       if (file) await this.importCsv(file);
     });
+  }
+
+  displayName(c) {
+    const item = this.ctx.itemOf?.(c.object);
+    if (item && String(item.root) !== String(c.object) && item.name) return tr(item.name);
+    return tr(c.name);
   }
 
   open() {
@@ -213,6 +219,7 @@ export class TablePanel {
   }
 
   editFleet(el) {
+    if (String(el.value).trim() === '') return;
     const cfg = this.ctx.cell()?.flow?.settings ?? {};
     this.fleetDirty ??= {
       amr_load: cfg.amr_load || 5,
@@ -269,7 +276,7 @@ export class TablePanel {
               return `<td${cls}><input type="number" class="num" data-uid="${escapeHtml(c.object)}" data-key="${col.key}" data-scale="${col.scale}" value="${shown}" min="0" step="${col.step}"${ro ? ' disabled' : ''}></td>`;
             })
             .join('');
-          return `<tr><td class="tbl-name"><button class="tbl-link" data-focus="${escapeHtml(c.object)}" title="${t('3D 화면에서 보기')}">${escapeHtml(tr(c.name))}</button></td>${
+          return `<tr><td class="tbl-name"><button class="tbl-link" data-focus="${escapeHtml(c.object)}" title="${t('3D 화면에서 보기')}">${escapeHtml(this.displayName(c))}</button></td>${
             this.tab !== 'station' ? `<td class="tbl-kind">${escapeHtml(KIND_NAMES[c.kind] ?? c.kind)}</td>` : ''
           }${cells}</tr>`;
         })
@@ -374,17 +381,11 @@ export class TablePanel {
         const v = raw * col.scale;
         return Number.isInteger(v) ? v : Number(v.toFixed(3));
       });
-      lines.push([c.object, tr(c.name), c.kind, ...vals].map(q).join(','));
+      lines.push([c.object, this.displayName(c), c.kind, ...vals].map(q).join(','));
     }
-    const blob = new Blob([`\ufeff${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `kynex-params-${this.tab}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    this.ctx.toast(t('{file}을(를) 내려받았습니다', { file: link.download }));
+    const filename = `kynex-params-${this.tab}.csv`;
+    saveBlob(`\ufeff${lines.join('\r\n')}\r\n`, filename, 'text/csv;charset=utf-8');
+    this.ctx.toast(t('{file}을(를) 내려받았습니다', { file: filename }));
   }
 
   async importCsv(file) {
@@ -395,15 +396,20 @@ export class TablePanel {
     const uidIdx = header.indexOf('uid');
     const nameIdx = header.indexOf('name');
     if (uidIdx < 0 && nameIdx < 0) return this.ctx.toast(t('CSV 첫 줄에 uid 또는 name 열이 필요합니다'));
-    const allComps = this.ctx.cell()?.components ?? [];
+    const tabComps = this.rowsFor(this.tab);
     const colMap = new Map(COLUMNS[this.tab].map((c) => [c.key.toLowerCase(), c]));
     let matched = 0;
     for (const r of rows.slice(1)) {
       const uidVal = uidIdx >= 0 ? r[uidIdx] : '';
       const nameVal = nameIdx >= 0 ? r[nameIdx] : '';
       const comp =
-        allComps.find((c) => uidVal && c.object === uidVal) ??
-        allComps.find((c) => nameVal && (c.name === nameVal || tr(c.name) === nameVal));
+        tabComps.find((c) => uidVal && String(c.object) === uidVal) ??
+        tabComps.find((c) => {
+          if (!nameVal) return false;
+          const disp = this.displayName(c);
+          const item = this.ctx.itemOf?.(c.object);
+          return c.name === nameVal || tr(c.name) === nameVal || disp === nameVal || item?.name === nameVal;
+        });
       if (!comp) continue;
       const entry = this.dirty.get(comp.object) ?? { props: {} };
       let touched = false;

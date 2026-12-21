@@ -175,6 +175,22 @@ impl Posing {
         actives
     }
 
+    /// Forgets programs, held joint poses, and teaching state for deleted objects.
+    pub fn forget(&mut self, roots: &[u64]) {
+        if roots.is_empty() {
+            return;
+        }
+        let gone: HashSet<u64> = roots.iter().copied().collect();
+        let before = self.programs.len();
+        self.programs.retain(|r, _| !gone.contains(r));
+        self.saved.retain(|r, _| !gone.contains(r));
+        self.held.retain(|r, _| !gone.contains(r));
+        self.via.retain(|r, _| !gone.contains(r));
+        if self.programs.len() != before {
+            self.programs_changed = true;
+        }
+    }
+
     /// The robots posed by hand, as undoing keeps them: by robot, each
     /// joint's position.
     pub fn held_json(&self) -> Value {
@@ -353,6 +369,14 @@ impl Posing {
     #[cfg(test)]
     pub fn program(&self, root: u64) -> Option<&Program> {
         self.programs.get(&root)?.active()
+    }
+
+    /// Number of steps currently in robot `root`'s active routine.
+    pub(crate) fn active_step_count(&self, root: u64) -> usize {
+        self.programs
+            .get(&root)
+            .and_then(Programs::active)
+            .map_or(0, |p| p.steps.len())
     }
 
     /// Where robot `root` stands as shown: held, or as the scene has it.

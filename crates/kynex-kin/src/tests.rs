@@ -554,3 +554,106 @@ fn branches_and_variables_go_to_every_controller() {
         }
     }
 }
+
+#[test]
+fn non_finite_speeds_short_seeds_and_invalid_pallet_exports_never_panic() {
+    let doc = load(UR5E);
+    let (_, base) = find(&doc, "base_link");
+    let (_, flange) = find(&doc, "tool0");
+    let kin = Kinematics::of(&doc, base).unwrap();
+    let tool = kin.tool(flange, DAffine3::IDENTITY).unwrap();
+
+    // Short seed with restarts preserves 6-DOF solution length.
+    let sol = kin.solve(
+        &tool,
+        &Goal {
+            position: DVec3::new(0.4, 0.1, 0.3),
+            rotation: None,
+        },
+        &[0.1, -0.2],
+        &Options {
+            restarts: 3,
+            ..Options::default()
+        },
+    );
+    assert_eq!(sol.positions.len(), kin.vars.len());
+
+    // NaN speed and short waypoint positions do not panic in plan() or at(NaN).
+    let w0 = crate::path::Waypoint {
+        kind: crate::path::MoveKind::Joint,
+        positions: vec![0.0],
+        speed: f64::NAN,
+        blend: 0.0,
+        via: None,
+    };
+    let w1 = crate::path::Waypoint {
+        kind: crate::path::MoveKind::Circular,
+        positions: vec![0.3, -1.0, 1.2, -1.5, -1.5, 0.1],
+        speed: f64::NAN,
+        blend: 0.0,
+        via: Some(vec![0.15, -1.0, 1.2, -1.5, -1.5, 0.05]),
+    };
+    let planned = crate::path::plan(&kin, &tool, &[w0.clone(), w1.clone()], false);
+    assert!(planned.duration.is_finite());
+    assert_eq!(planned.at(f64::NAN).len(), kin.vars.len());
+
+    // Invalid pallet reference returns Err across all 4 writers instead of panicking.
+    let bad_export = crate::post::Export {
+        name: "bad",
+        moves: vec![crate::post::Move {
+            name: "P1",
+            waypoint: &w1,
+            before: vec![crate::post::Op::SetVar {
+                name: "bad; import os".into(),
+                value: 1,
+                add: false,
+            }],
+            place: Some(crate::post::Place { pallet: 3, from: 0 }),
+        }],
+        close: false,
+        base,
+        flange,
+        trailing: Vec::new(),
+        pallets: Vec::new(),
+        markers: false,
+    };
+    let writers: [&dyn crate::post::Writer; 4] = [
+        &crate::urscript::Ur,
+        &crate::rapid::Abb,
+        &crate::drl::Doosan,
+        &crate::fanuc::Fanuc,
+    ];
+    for writer in writers {
+        assert!(writer.write(&kin, &tool, &bad_export).is_err());
+    }
+
+    // Unsafe variable names are sanitized into safe identifiers.
+    let safe_export = crate::post::Export {
+        name: "safe",
+        moves: vec![crate::post::Move {
+            name: "P1",
+            waypoint: &w1,
+            before: vec![crate::post::Op::SetVar {
+                name: "bad; import os".into(),
+                value: 1,
+                add: false,
+            }],
+            place: None,
+        }],
+        close: false,
+        base,
+        flange,
+        trailing: Vec::new(),
+        pallets: Vec::new(),
+        markers: false,
+    };
+    for writer in [
+        &crate::urscript::Ur as &dyn crate::post::Writer,
+        &crate::rapid::Abb,
+        &crate::drl::Doosan,
+    ] {
+        let code = writer.write(&kin, &tool, &safe_export).unwrap();
+        assert!(!code.contains("bad; import os"), "{code}");
+        assert!(code.contains("kv_bad__import_os"), "{code}");
+    }
+}

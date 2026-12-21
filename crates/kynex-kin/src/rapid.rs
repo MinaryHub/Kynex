@@ -150,6 +150,7 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
     if export.moves.is_empty() {
         return Err("프로그램에 지점이 없습니다".into());
     }
+    crate::post::check_pallets(export)?;
     let any = &export.moves[0].waypoint.positions;
     // With a track, the frame it stands in; else the arm's own base.
     let frame = if axes.outside.is_empty() {
@@ -195,6 +196,9 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
             }
             _ => {}
         }
+    }
+    if axes.outside.len() + units.len() > 6 {
+        return Err("RAPID: 외부축과 포지셔너 합계는 최대 6개까지입니다".into());
     }
     for (k, m) in export.moves.iter().enumerate() {
         let w = m.waypoint;
@@ -331,7 +335,7 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
     let _ = writeln!(out, "    ConfJ \\Off;");
     let _ = writeln!(out, "    ConfL \\Off;");
 
-    let mut velset: Option<u32> = None;
+    let velset: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
     let mut mark = 0;
     // What an outside axis is at before move `k`: the move before's.
     let before = |k: usize| {
@@ -352,7 +356,7 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
         let e = ext(before(k));
         for op in &m.before {
             if matches!(op, Op::If(_) | Op::While(_) | Op::Else | Op::End) {
-                velset = None;
+                velset.set(None);
             }
             blocks.op(out, indent, op, export, &e);
         }
@@ -373,9 +377,9 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
             MoveKind::Joint => (w.speed.clamp(0.01, 1.0) * 100.0).round() as u32,
             _ => 100,
         };
-        if velset != Some(share) {
+        if velset.get() != Some(share) {
             let _ = writeln!(out, "{indent}VelSet {share}, 5000;");
-            velset = Some(share);
+            velset.set(Some(share));
         }
         // On a pallet: moved by how far the place counted to is from the
         // place it was taught over, a coordinate at a time (RAPID arrays
@@ -394,7 +398,7 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
         };
         let speed = format!("kynex_v{}", (w.speed * 1000.0).round().max(1.0) as u32);
         match kind {
-            MoveKind::Joint if m.place.is_none() || k == 0 => {
+            MoveKind::Joint if m.place.is_none() => {
                 let _ = writeln!(
                     out,
                     "{indent}MoveAbsJ j{}, vmax, {zone}, kynex_tool;",
@@ -438,10 +442,17 @@ pub fn rapid(kin: &Kinematics, tool: &Tool, export: &Export) -> Result<String, S
     // Wherever the robot stands, it goes to the first point by its joints.
     let first = &export.moves[0];
     let _ = writeln!(out, "    ! To the start");
-    body(&mut out, "    ", 0, first, MoveKind::Joint);
+    let start = Move {
+        name: first.name,
+        waypoint: first.waypoint,
+        before: first.before.clone(),
+        place: None,
+    };
+    body(&mut out, "    ", 0, &start, MoveKind::Joint);
     let rest = &export.moves[1..];
     if export.close {
         let _ = writeln!(out, "    WHILE TRUE DO");
+        velset.set(None);
         for (k, m) in rest.iter().enumerate() {
             body(&mut out, "      ", k + 1, m, m.waypoint.kind);
         }
@@ -547,7 +558,8 @@ fn cond(c: &Cond) -> String {
                 "!=" => "<>",
                 c => c,
             };
-            format!("kv_{name} {cmp} {value}")
+            let var = crate::post::var_ident(name);
+            format!("kv_{var} {cmp} {value}")
         }
     }
 }
@@ -599,10 +611,11 @@ fn op_lines(out: &mut String, indent: &str, op: &Op, export: &Export, ext: &Ext)
             )
         }
         Op::SetVar { name, value, add } => {
+            let var = crate::post::var_ident(name);
             if *add {
-                writeln!(out, "{indent}kv_{name} := kv_{name} + {value};")
+                writeln!(out, "{indent}kv_{var} := kv_{var} + {value};")
             } else {
-                writeln!(out, "{indent}kv_{name} := {value};")
+                writeln!(out, "{indent}kv_{var} := {value};")
             }
         }
         // Blocks are `Blocks::op`'s.

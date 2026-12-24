@@ -104,6 +104,24 @@ const ioName = (n, output) => {
   return t('툴 {kind} {n}', { kind, n: n - 16 });
 };
 
+// How times vary, by number: as KYNEX draws them (`cell/chance.rs`).
+export const DISTS = [
+  [0, t('고정')],
+  [1, t('균등 ±폭')],
+  [2, t('삼각 ±폭')],
+  [3, t('정규 σ')],
+  [4, t('지수')],
+  [5, t('로그정규 σ')],
+  [6, t('감마 σ')],
+  [7, t('와이블 σ')],
+];
+
+// What a machine draws, at work and standing by.
+const POWER = [
+  ['power', t('소비 전력'), 'kW', 1],
+  ['standby', t('대기 전력'), 'kW', 1],
+];
+
 // Each kind's settings, as the inspector shows them: key, label, unit, and
 // how the shown number maps to KYNEX's.
 export const FIELDS = {
@@ -111,6 +129,7 @@ export const FIELDS = {
     ['cycle', t('가공 시간'), 's', 1],
     ['door', t('문 개폐'), 's', 1],
     ['chuck', t('척 개폐'), 's', 1],
+    ...POWER,
   ],
   infeed: [
     ['rows', t('행'), '', 1],
@@ -121,6 +140,7 @@ export const FIELDS = {
   molder: [
     ['cycle', t('성형 시간'), 's', 1],
     ['door', t('가드 개폐'), 's', 1],
+    ...POWER,
   ],
   conveyor: [
     ['rule', t('분기 방식'), '', 1, RULES.map(([v, l]) => [v, l])],
@@ -128,16 +148,19 @@ export const FIELDS = {
     ['feed', t('공급 간격'), 's', 1],
     ['drain', t('끝에서 치움'), '', 1, [[0, t('아니오')], [1, t('예')]]],
     ['reverse', t('방향 반전'), '', 1, [[0, t('아니오')], [1, t('예')]]],
+    ...POWER,
   ],
   amr: [
     ['speed', t('주행 속도'), 'mm/s', 1000],
+    ['accel', t('가감속'), 'mm/s²', 1000],
     ['capacity', t('적재량'), t('개'), 1],
     ['gather', t('모아 싣기 최대 대기'), 's', 1],
     ['battery', t('배터리'), t('분'), 1],
     ['charge', t('충전 시간'), t('분'), 1],
+    ...POWER,
   ],
   amr_stop: [['charger', t('충전소'), '', 1, [[0, t('아님')], [1, t('충전소')]]]],
-  positioner: [['speed', t('회전 속도'), '°/s', 180 / Math.PI]],
+  positioner: [['speed', t('회전 속도'), '°/s', 180 / Math.PI], ...POWER],
   // A choice is a list of [value, label].
   door: [
     ['swing', t('동작'), '', 1, [[0, t('미닫이')], [1, t('여닫이')]]],
@@ -149,7 +172,7 @@ export const FIELDS = {
     ['rule', t('분기 방식'), '', 1, RULES.map(([v, l]) => [v, l])],
     ['feed', t('공급 간격'), 's', 1],
     ['kanban', t('칸반 한도'), t('개'), 1],
-    ['dist', t('시간 분포'), '', 1, [[0, t('고정')], [1, t('균등 ±폭')], [2, t('삼각 ±폭')], [3, t('정규 σ')], [4, t('지수')]]],
+    ['dist', t('시간 분포'), '', 1, DISTS],
     ['spread', t('폭·σ'), 's', 1],
     ['capacity', t('내보낼 자리'), t('개'), 1],
     ['speed', t('이송 속도'), 'mm/s', 1000],
@@ -157,11 +180,13 @@ export const FIELDS = {
   station: [
     ['rule', t('분기 방식'), '', 1, RULES.map(([v, l]) => [v, l])],
     ['cycle', t('처리 시간'), 's', 1],
-    ['dist', t('시간 분포'), '', 1, [[0, t('고정')], [1, t('균등 ±폭')], [2, t('삼각 ±폭')], [3, t('정규 σ')], [4, t('지수')]]],
+    ['dist', t('시간 분포'), '', 1, DISTS],
     ['spread', t('폭·σ'), 's', 1],
     ['setup', t('품종 교체 시간'), 's', 1],
     ['mtbf', t('고장 간격'), 's', 1],
     ['mttr', t('수리 시간'), 's', 1],
+    ['fail_shape', t('고장 형상'), 'β', 1],
+    ['mttr_cv', t('수리 변동'), '%', 100],
     ['pm_every', t('보전 간격'), 's', 1],
     ['pm_time', t('보전 시간'), 's', 1],
     ['scrap', t('불량률'), '%', 100],
@@ -172,6 +197,7 @@ export const FIELDS = {
     ['takes', t('투입 수'), t('개'), 1],
     ['makes', t('배출 수'), t('개'), 1],
     ['speed', t('이송 속도'), 'mm/s', 1000],
+    ...POWER,
   ],
   buffer: [
     ['rule', t('분기 방식'), '', 1, RULES.map(([v, l]) => [v, l])],
@@ -206,12 +232,13 @@ const SIGNED = new Set(['travel', 'angle']);
 FIELDS.outfeed = FIELDS.infeed;
 
 
-// Station fields grouped into three logical sections in the inspector
+// Station fields grouped into logical sections in the inspector
 // (FIELDS.station stays flat so parameter sweeps still list every numeric prop).
 const STATION_GROUPS = [
   ['basic', t('기본 공정'), ['cycle', 'dist', 'spread', 'setup', 'holds', 'capacity', 'speed']],
-  ['reliability', t('신뢰성·품질'), ['mtbf', 'mttr', 'pm_every', 'pm_time', 'scrap']],
+  ['reliability', t('신뢰성·품질'), ['mtbf', 'mttr', 'fail_shape', 'mttr_cv', 'pm_every', 'pm_time', 'scrap']],
   ['routing', t('흐름·작업자'), ['rule', 'join', 'takes', 'makes', 'crew']],
+  ['energy', t('전력'), ['power', 'standby']],
 ];
 
 // What carries along a link, by its number, and its arrow's colour.
@@ -223,7 +250,7 @@ export class CellPanel {
   constructor(ctx) {
     this.ctx = ctx;
     this.cell = { components: [], parts: [] };
-    this.stationGroupOpen = { basic: true, reliability: false, routing: false };
+    this.stationGroupOpen = { basic: true, reliability: false, routing: false, energy: false };
     this.markers = new THREE.Group();
     ctx.scene.add(this.markers);
     // Each flow piece's name over it: drawn again only when a name or a
@@ -271,7 +298,14 @@ export class CellPanel {
       // Where scrapped parts from a station go (empty = destroy).
       if (e.target.dataset.flowRework !== undefined) this.send({ op: 'flow_rework', object: this.ctx.selected(), target: e.target.value || null });
     });
+    // Measured times typed in: kept over the inspector being drawn anew.
+    this.box.addEventListener('input', (e) => {
+      if (e.target.dataset.fit !== undefined) this.fit = { object: this.ctx.selected(), text: e.target.value };
+    });
     this.box.addEventListener('click', (e) => {
+      if (e.target.closest('[data-fit-run]')) return this.fitTimes();
+      const use = e.target.closest('[data-fit-use]');
+      if (use) return this.useFit(this.fit?.found?.fits?.[Number(use.dataset.fitUse)]);
       const act = e.target.closest('[data-cell]')?.dataset.cell;
       if (act) this.send({ op: act, object: this.ctx.selected() });
       const action = e.target.closest('[data-machine]')?.dataset.machine;
@@ -773,15 +807,59 @@ export class CellPanel {
           if (c.props.takes > 1 || c.props.makes > 1) tags.push(`${c.props.takes}→${c.props.makes}`);
           return tags.length ? `<span class="sec-tag">${tags.join(' · ')}</span>` : '';
         }
+        if (id === 'energy' && c.props.power > 0) return `<span class="sec-tag">${c.props.power} kW</span>`;
         return '';
       };
       return STATION_GROUPS.map(([id, title, keys]) => {
         const rows = keys.map((k) => byKey.get(k)).filter(Boolean).map(renderOne).join('');
         const open = this.stationGroupOpen[id] ? ' open' : '';
-        return `<details class="insp-io insp-section" data-st-group="${id}"${open}><summary>${title}${badgeOf(id)}</summary><div class="insp-props">${rows}</div></details>`;
+        return `<details class="insp-io insp-section" data-st-group="${id}"${open}><summary>${title}${badgeOf(id)}</summary><div class="insp-props">${rows}</div>${id === 'basic' ? this.fitHtml(c) : ''}</details>`;
       }).join('');
     }
-    return fields.map(renderOne).join('');
+    return fields.map(renderOne).join('') + (c?.kind === 'source' ? this.fitHtml(c) : '');
+  }
+
+  // Times measured on the floor, and the distribution they fit: found by
+  // KYNEX (`fit_times`), taken for the component's own with a click.
+  fitHtml(c) {
+    const f = this.fit?.object === c.object ? this.fit : null;
+    return `<details class="insp-fit"${f ? ' open' : ''}><summary>${t('실측 시간으로 분포 맞추기')}</summary>
+      <textarea data-fit rows="3" spellcheck="false" aria-label="${t('실측 시간 (초)')}" placeholder="${t('초 단위 실측값을 쉼표나 줄바꿈으로 나눠 붙여 넣으세요 (5개 이상)')}">${this.ctx.escapeHtml(f?.text ?? '')}</textarea>
+      <button type="button" class="text-btn" data-fit-run>${t('분포 찾기')}</button>
+      <div class="fit-out">${f?.found ? this.fitsHtml(f.found) : ''}</div></details>`;
+  }
+
+  fitsHtml(found) {
+    const n = (x) => Number(x.toFixed(2));
+    const rows = found.fits
+      .slice(0, 4)
+      .map((f, k) => {
+        const name = String(DISTS.find(([v]) => v === f.dist)?.[1] ?? f.dist).replace(/ (σ|±.*)$/, '');
+        const good = f.good ? `<b class="fit-good">${t('맞음')}</b>` : `<span class="fit-bad">${t('어긋남')}</span>`;
+        return `<div class="fit-row"><span>${name}</span><span class="num">${n(f.mean)} s${f.spread > 0 ? ` · ${n(f.spread)} s` : ''}</span>${good}<button type="button" class="text-btn" data-fit-use="${k}">${t('적용')}</button></div>`;
+      })
+      .join('');
+    return `<p class="muted">${t('{n}개 · 평균 {mean} s · 표준편차 {sd} s · {min}–{max} s', { n: found.n, mean: n(found.mean), sd: n(found.sd), min: n(found.min), max: n(found.max) })}</p><div class="fit-row fit-head"><span>${t('시간 분포')}</span><span>${t('평균 · 폭·σ')}</span></div>${rows}`;
+  }
+
+  fitTimes() {
+    const object = this.ctx.selected();
+    const box = this.box.querySelector('[data-fit]');
+    const times = (box?.value ?? '').split(/[\s,;]+/).filter(Boolean).map(Number);
+    if (times.some((x) => !Number.isFinite(x))) return this.ctx.toast(t('숫자가 아닌 값이 있습니다'));
+    this.send({ op: 'fit_times', times }, (found) => {
+      this.fit = { object, text: box.value, found };
+      const out = this.box.querySelector('.fit-out');
+      if (out && this.ctx.selected() === object) out.innerHTML = this.fitsHtml(found);
+    });
+  }
+
+  useFit(f) {
+    const object = this.ctx.selected();
+    const c = this.componentOf(object);
+    if (!f || !c) return;
+    const mean = c.kind === 'source' ? { feed: f.mean } : { cycle: f.mean };
+    this.send({ op: 'role_many', objects: [String(object)], props: { ...mean, dist: f.dist, spread: f.spread } }, () => this.ctx.toast(t('실측 분포를 적용했습니다')));
   }
 
   // How parts go along the link `from` → `to`: { by, robot, via, reach }.

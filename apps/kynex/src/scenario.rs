@@ -17,13 +17,11 @@ use kreate_scene::Document;
 use serde_json::{json, Value};
 
 use crate::cell::Cell;
+use crate::engine::Engine;
 use crate::library::Library;
 use crate::pose::Posing;
 use crate::run::Runner;
-use crate::timeline::{Now, Timeline};
-
-/// The simulation's step, seconds: fine beside a gripper's half second.
-const STEP: f64 = 0.02;
+use crate::timeline::Timeline;
 
 /// What a scenario holds: the project's equipment, roles and programs, as
 /// the project file keeps them.
@@ -42,6 +40,17 @@ pub fn simulate(session: &Document, saved: &Value, seconds: f64) -> Value {
 
 /// The same, the flow's random numbers drawn from `seed`.
 pub fn simulate_seeded(session: &Document, saved: &Value, seconds: f64, seed: u64) -> Value {
+    simulate_whole(session, saved, seconds, seed).0
+}
+
+/// The same, and with it the flow's own summary, its series and all.
+pub fn simulate_whole(
+    session: &Document,
+    saved: &Value,
+    seconds: f64,
+    seed: u64,
+) -> (Value, Value) {
+    let failed = |name: &str, why: &str| (failed(name, why), Value::Null);
     let list = |key: &str| saved[key].as_array().cloned().unwrap_or_default();
     let name = saved["name"].as_str().unwrap_or_default();
     let mut library = Library::from_saved(&list("library"));
@@ -93,49 +102,29 @@ pub fn simulate_seeded(session: &Document, saved: &Value, seconds: f64, seed: u6
     let mut t = 0.0;
     let mut alarm = None;
     let mut carry = crate::carry::Carry::default();
-    while t <= seconds {
-        let now = start + Duration::from_secs_f64(t);
-        for r in &mut runners {
-            r.tick(t, now, &mut posing, &mut cell, &doc);
-        }
-        cell.tick(&doc, t, now);
-        // Robots carrying the flow's parts, as in the viewer.
-        carry.step(
-            &doc,
+    loop {
+        let mut engine = Engine {
+            scene: &doc,
+            cell: &mut cell,
+            posing: &mut posing,
+            runners: &mut runners,
+            carry: &mut carry,
+        };
+        // Robots carrying the flow's parts too, as in the viewer.
+        engine.step(
             t,
-            &mut cell,
-            &posing,
-            &mut runners,
+            start + Duration::from_secs_f64(t),
             &|_| false,
             &mut |_, _, _, _, _| 0,
         );
-        delivered += cell.supply(&doc);
+        delivered += engine.cell.supply(&doc);
         // Warmed up: the figures from here.
-        if cell.take_warmed() {
+        if engine.cell.take_warmed() {
             timeline = Timeline::new(t);
             delivered = 0;
         }
-        let mut lanes: Vec<Now> = runners
-            .iter()
-            .map(|r| Now {
-                key: r.root.to_string(),
-                name: crate::collide::label(&doc, r.root),
-                group: "robot",
-                activity: r.activity(),
-            })
-            .collect();
-        lanes.extend(
-            cell.activities(&doc)
-                .into_iter()
-                .map(|(uid, name, activity)| Now {
-                    key: uid.to_string(),
-                    name,
-                    group: "machine",
-                    activity,
-                }),
-        );
-        timeline.sample(t, lanes);
-        if let Some(r) = runners.iter().find(|r| r.stopped()) {
+        timeline.sample(t, engine.activities());
+        if let Some(r) = engine.runners.iter().find(|r| r.stopped()) {
             alarm = Some(
                 r.to_json(t)["detail"]
                     .as_str()
@@ -144,7 +133,10 @@ pub fn simulate_seeded(session: &Document, saved: &Value, seconds: f64, seed: u6
             );
             break;
         }
-        t += STEP;
+        if t >= seconds {
+            break;
+        }
+        t = engine.next(t, seconds);
     }
 
     let record = timeline.to_json();
@@ -183,7 +175,7 @@ pub fn simulate_seeded(session: &Document, saved: &Value, seconds: f64, seed: u6
         0.0
     };
     let per_part = (rate > 0.0).then(|| cell.cost()["per_hour"].as_f64().unwrap_or(0.0) / rate);
-    json!({
+    let mut out = json!({
         "name": name,
         "ok": true,
         "seconds": elapsed,
@@ -208,7 +200,15 @@ pub fn simulate_seeded(session: &Document, saved: &Value, seconds: f64, seed: u6
             "work": share(l, &["move", "grip"]),
             "wait": share(l, &["wait", "pause"]),
         })).collect::<Vec<_>>(),
-    })
+    });
+    if flow {
+        // How it was over the run, not at its end; and its spread.
+        out["wip_mean"] = summary["wip_mean"].clone();
+        out["lead_p95"] = summary["lead"]["p95"].clone();
+        out["efficiency"] = summary["lead"]["efficiency"].clone();
+        out["kwh_per_part"] = summary["power"]["per_part"].clone();
+    }
+    (out, summary)
 }
 
 /// Student's t for a 95 % interval with `n` runs (n − 1 degrees of
@@ -223,7 +223,7 @@ fn t95(n: usize) -> f64 {
 }
 
 /// The mean of `xs`, and the half-width of its 95 % confidence interval.
-fn mean_ci(xs: &[f64]) -> (f64, f64) {
+pub(crate) fn mean_ci(xs: &[f64]) -> (f64, f64) {
     let n = xs.len();
     if n == 0 {
         return (0.0, 0.0);
@@ -268,17 +268,10 @@ pub fn with_assets(saved: &Value, assets: &[Value]) -> Value {
     out
 }
 
-/// Scenario `saved` run `reps` times, each with its own seed (1, 2, …):
-/// its figures their means, parts an hour and lead time each with the
-/// half-width of a 95 % confidence interval, the bottleneck the one most
-/// often found. One run failing, the scenario does.
-pub fn replicate(session: &Document, saved: &Value, seconds: f64, reps: usize) -> Value {
-    use rayon::prelude::*;
-    let reps = reps.clamp(1, 50);
-    let runs: Vec<Value> = (1..=reps as u64)
-        .into_par_iter()
-        .map(|seed| simulate_seeded(session, saved, seconds, seed))
-        .collect();
+/// The figures of `runs` of one scenario, with seeds 1, 2, …: as
+/// [`replicate`] says.
+pub fn summarise(runs: &[Value]) -> Value {
+    let reps = runs.len();
     if let Some(failed) = runs.iter().find(|r| r["ok"] == false) {
         return failed.clone();
     }
@@ -315,7 +308,7 @@ pub fn replicate(session: &Document, saved: &Value, seconds: f64, reps: usize) -
     };
     // The bottleneck most often, at its mean share.
     let mut found: Vec<(String, Vec<f64>)> = Vec::new();
-    for r in &runs {
+    for r in runs {
         if let (Some(name), Some(busy)) = (
             r["bottleneck"]["name"].as_str(),
             r["bottleneck"]["busy"].as_f64(),
@@ -339,11 +332,28 @@ pub fn replicate(session: &Document, saved: &Value, seconds: f64, reps: usize) -
     out["lead_ci"] = lead.map_or(Value::Null, |l| json!(l.1));
     out["per_part"] = per_part.map_or(Value::Null, |v| json!(v));
     out["wip"] = wip.map_or(Value::Null, |v| json!(v));
+    for key in ["wip_mean", "lead_p95", "efficiency", "kwh_per_part"] {
+        let xs = of(key);
+        if !xs.is_empty() {
+            out[key] = json!(mean_ci(&xs).0);
+        }
+    }
+    // Each run's, by its seed: to set against another scenario's.
+    out["rates"] = json!(of("per_hour"));
     out["problem"] = problem.map_or(Value::Null, |p| json!(p));
     out["bottleneck"] = bottleneck.unwrap_or(Value::Null);
     out["machine_lanes"] = json!(lanes("machine_lanes", &["utilization", "blocked"]));
     out["robot_lanes"] = json!(lanes("robot_lanes", &["work", "wait"]));
     out
+}
+
+/// Scenario `saved` run `reps` times and summed up: a comparison of one.
+#[cfg(test)]
+pub fn replicate(session: &Document, saved: &Value, seconds: f64, reps: usize) -> Value {
+    let one = std::slice::from_ref(saved);
+    compare(session, one, seconds, reps, 0.0, &Default::default())
+        .expect("not stopped")
+        .remove(0)
 }
 
 /// The most values a sweep tries.
@@ -356,13 +366,12 @@ pub const MOST_VALUES: usize = 12;
 pub fn sweep(
     session: &Document,
     base: &Value,
-    object: &str,
-    prop: &str,
+    (object, prop): (&str, &str),
     values: &[f64],
     seconds: f64,
     reps: usize,
+    progress: &crate::study::Progress,
 ) -> Result<Vec<Value>, String> {
-    use rayon::prelude::*;
     if values.is_empty() || values.len() > MOST_VALUES {
         return Err(format!("값은 1–{MOST_VALUES}개입니다"));
     }
@@ -375,32 +384,109 @@ pub fn sweep(
         return Err(format!("{prop}: 이 컴포넌트에 없는 설정입니다"));
     }
     let name = role["name"].as_str().unwrap_or_default().to_string();
-    Ok(values
-        .par_iter()
+    let points: Vec<Value> = values
+        .iter()
         .map(|v| {
-            let mut s = base.clone();
-            for r in s["cell"].as_array_mut().into_iter().flatten() {
-                if r["object"] == object {
-                    r["props"][prop] = json!(v);
-                }
-            }
+            let mut s = crate::study::with_setting(base, object, prop, *v);
             s["name"] = json!(format!("{name} {prop}={v}"));
-            let mut out = replicate(session, &s, seconds, reps);
+            s
+        })
+        .collect();
+    let mut runs: Vec<Value> = crate::study::run_all(session, &points, seconds, reps, progress)?
+        .iter()
+        .zip(values)
+        .map(|(runs, v)| {
+            let mut out = summarise(runs);
             out["value"] = json!(v);
             out
         })
-        .collect())
+        .collect();
+    crate::study::versus(&mut runs);
+    Ok(runs)
+}
+
+/// The scenarios of the project file `project`, whole, and the scene they
+/// are run in: the `.kreate` file `file`, or none.
+pub fn open(
+    project: &std::path::Path,
+    file: Option<&str>,
+) -> Result<(Document, Vec<Value>), String> {
+    let text =
+        std::fs::read_to_string(project).map_err(|e| format!("{}: {e}", project.display()))?;
+    let all: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", project.display()))?;
+    let scenarios = all["scenarios"].as_array().cloned().unwrap_or_default();
+    if scenarios.is_empty() {
+        return Err(format!(
+            "{}: 시나리오가 없습니다. 뷰어의 타임라인 ▸ 시나리오에서 저장하세요",
+            project.display()
+        ));
+    }
+    let assets: Vec<Value> = all["library"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v.get("custom").is_some() || v.get("robot_model").is_some())
+        .cloned()
+        .collect();
+    let session = match file {
+        Some(path) => {
+            let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            kreate_io::container::read(std::io::BufReader::new(f))
+                .map_err(|e| format!("{path}: {e}"))?
+                .document
+        }
+        None => Document::new(),
+    };
+    let whole = scenarios.iter().map(|s| with_assets(s, &assets)).collect();
+    Ok((session, whole))
+}
+
+/// Each of `scenarios` run and summed up, set against the first: `reps`
+/// times each or, with a `precision`, as often as it takes for its parts an
+/// hour to be sure to within that share of them.
+pub fn compare(
+    session: &Document,
+    scenarios: &[Value],
+    seconds: f64,
+    reps: usize,
+    precision: f64,
+    progress: &crate::study::Progress,
+) -> Result<Vec<Value>, String> {
+    use rayon::prelude::*;
+    let mut results: Vec<Value> = if precision > 0.0 {
+        scenarios
+            .par_iter()
+            .map(|s| {
+                crate::study::until_sure(
+                    session,
+                    s,
+                    seconds,
+                    precision,
+                    crate::study::MOST_RUNS,
+                    progress,
+                )
+            })
+            .collect::<Result<_, String>>()?
+    } else {
+        crate::study::run_all(session, scenarios, seconds, reps.clamp(1, 50), progress)?
+            .iter()
+            .map(|runs| summarise(runs))
+            .collect()
+    };
+    crate::study::versus(&mut results);
+    Ok(results)
 }
 
 /// `kynex compare`: runs every scenario in the project file and prints how
 /// each did, side by side. The scene is the `.kreate` file `--file`, or
 /// none: a cell laid out from the library alone.
 pub fn run(args: Vec<String>) -> Result<(), String> {
-    use rayon::prelude::*;
     let mut project = crate::paths::default_project();
     let mut file = None;
     let mut hours = 1.0;
     let mut reps = 1;
+    let mut precision = 0.0;
     let mut as_json = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -421,44 +507,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                     .filter(|r| (1..=50).contains(r))
                     .ok_or("--reps needs a number of runs, 1 to 50")?
             }
+            "--precision" => {
+                precision = it
+                    .next()
+                    .and_then(|p| p.parse::<f64>().ok())
+                    .filter(|p| (0.1..=50.0).contains(p))
+                    .ok_or("--precision needs a per cent, 0.1 to 50")?
+                    / 100.0
+            }
             "--json" => as_json = true,
             a => return Err(format!("unknown argument {a:?}")),
         }
     }
-    let text =
-        std::fs::read_to_string(&project).map_err(|e| format!("{}: {e}", project.display()))?;
-    let all: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", project.display()))?;
-    let scenarios = all["scenarios"].as_array().cloned().unwrap_or_default();
-    if scenarios.is_empty() {
-        return Err(format!(
-            "{}: 시나리오가 없습니다. 뷰어의 타임라인 ▸ 시나리오에서 저장하세요",
-            project.display()
-        ));
-    }
-    let assets: Vec<Value> = all["library"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|v| v.get("custom").is_some() || v.get("robot_model").is_some())
-        .cloned()
-        .collect();
-    let session = match &file {
-        Some(path) => {
-            let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            kreate_io::container::read(std::io::BufReader::new(f))
-                .map_err(|e| format!("{path}: {e}"))?
-                .document
-        }
-        None => Document::new(),
-    };
-    let results: Vec<Value> = scenarios
-        .par_iter()
-        .map(|s| {
-            let full = with_assets(s, &assets);
-            replicate(&session, &full, hours * 3600.0, reps)
-        })
-        .collect();
+    let (session, scenarios) = open(&project, file.as_deref())?;
+    let results = compare(
+        &session,
+        &scenarios,
+        hours * 3600.0,
+        reps,
+        precision,
+        &crate::study::Progress::default(),
+    )?;
     if as_json {
         for r in &results {
             println!("{r}");
@@ -562,6 +631,7 @@ fn failed(name: &str, why: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::study::Progress;
 
     /// A line of the library's flow equipment, its station's time `cycle`,
     /// saved as a scenario.
@@ -648,11 +718,11 @@ mod tests {
         let runs = sweep(
             &Document::new(),
             &base,
-            &station,
-            "cycle",
+            (&station, "cycle"),
             &[5.0, 20.0, 30.0],
             600.0,
             1,
+            &Progress::default(),
         )
         .unwrap();
         assert_eq!(runs.len(), 3);
@@ -671,14 +741,23 @@ mod tests {
         assert!(sweep(
             &Document::new(),
             &base,
-            &station,
-            "nonsense",
+            (&station, "nonsense"),
             &[1.0],
             60.0,
-            1
+            1,
+            &Progress::default(),
         )
         .is_err());
-        assert!(sweep(&Document::new(), &base, &station, "cycle", &[], 60.0, 1).is_err());
+        assert!(sweep(
+            &Document::new(),
+            &base,
+            (&station, "cycle"),
+            &[],
+            60.0,
+            1,
+            &Progress::default()
+        )
+        .is_err());
     }
 
     #[test]

@@ -305,15 +305,15 @@ mod tests {
     /// A change meant to move these: run this test, and put what it
     /// prints in place of the table.
     const KPIS: &[(&str, u64, f64)] = &[
-        ("성능 데모 공장", 349, 0.4974),
-        ("공장 내부 전시", 24, 0.2619),
-        ("대규모 물류 창고", 65, 0.5564),
-        ("자동차 공장", 38, 0.9056),
-        ("LCD 공장", 0, 0.1049),
-        ("음료 공장", 6, 0.4699),
+        ("성능 데모 공장", 347, 0.4912),
+        ("공장 내부 전시", 23, 0.2626),
+        ("대규모 물류 창고", 65, 0.5436),
+        ("자동차 공장", 40, 0.9289),
+        ("LCD 공장", 0, 0.1135),
+        ("음료 공장", 7, 0.5354),
         ("정유 공장", 14, 0.6127),
-        ("반도체 공장", 0, 0.0622),
-        ("블럭 조립 공장", 32, 0.4082),
+        ("반도체 공장", 0, 0.0709),
+        ("블럭 조립 공장", 34, 0.4088),
     ];
 
     /// How far below its figure a demo may fall: simulations differ a
@@ -321,11 +321,11 @@ mod tests {
     const KPI_SLACK: f64 = 0.85;
 
     /// Each demo held to its figures (`KPIS`): an hour of each, all at
-    /// once. Slow — about a minute —, so run on its own, as CI does:
+    /// once. Slower than the other tests, so run on its own, as CI does:
     ///
     ///   cargo test -p kynex --lib demo_kpis -- --ignored
     #[test]
-    #[ignore = "an hour of every demo: about a minute; CI runs it"]
+    #[ignore = "an hour of every demo; CI runs it"]
     fn demo_kpis_hold() {
         assert_eq!(KPIS.len(), DEMOS.len(), "a figure for every demo");
         let measured: Vec<(&str, Value)> = std::thread::scope(|s| {

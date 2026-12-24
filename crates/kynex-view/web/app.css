@@ -967,7 +967,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .sc-bar input { width: 180px; }
 .sc-bar input:focus { border-color: var(--accent); }
 .sc-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-.sc-table th { text-align: right; font-weight: 500; color: var(--faint); padding: 3px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.sc-table th { text-align: right; font-weight: 500; color: var(--faint); padding: 3px 8px; border-bottom: 1px solid var(--line); vertical-align: bottom; word-break: keep-all; }
 .sc-table td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); font-family: var(--mono); white-space: nowrap; }
 .sc-table th:first-child, .sc-table td:first-child { text-align: left; font-family: inherit; }
 .sc-table td.sc-alarm { color: #ff5f5f; font-family: inherit; white-space: normal; text-align: left; }
@@ -1147,9 +1147,41 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .st-name { width: 120px; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-bar { flex: 1; display: flex; height: 16px; border-radius: 3px; overflow: hidden; background: var(--line); }
 .st-bar span { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; overflow: hidden; }
-.st-chart text { font-size: 10px; fill: var(--faint); }
+.st-chart text { font-size: 10px; fill: var(--muted); stroke: none; }
+.st-chart rect { stroke: none; }
 .st-line { fill: none; stroke: var(--info); stroke-width: 2; }
 .st-dot { fill: var(--info); }
+.st-column { fill: var(--info); }
+.st-column.rest { fill: var(--faint); }
+g:hover > .st-column { opacity: 0.75; }
+.st-shade { fill: var(--line); opacity: 0.6; }
+.st-spent span { margin-right: 2px; }
+.st-spent span:last-child { margin-right: 0; }
+.sc-progress { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); }
+.sc-progress[hidden] { display: none; }
+.sc-progress progress { flex: 1; max-width: 320px; height: 6px; accent-color: var(--accent); }
+.sc-bar label { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; white-space: nowrap; }
+.an-opt { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.an-opt[hidden] { display: none; }
+#an-vary { display: flex; flex-direction: column; gap: 4px; }
+.an-row select { max-width: 180px; }
+.sc-bar label input.num, .an-row input.num { width: 72px; min-width: 0; }
+.an-said { margin: 4px 0 6px; font-size: 12px; }
+.sc-table .an-diff { width: 84px; padding-left: 24px; text-align: left; }
+.sc-bar-rate.down { background: var(--faint); }
+.an-unsure { color: var(--muted); }
+.an-unsure .sc-bar-rate { background: var(--line-2); }
+.an-up { color: #3fcf8e; }
+.an-down { color: #ff7d6e; }
+.sc-list h4 { margin: 0 0 4px; font-size: 11px; font-weight: 500; color: var(--muted); }
+.insp-fit { margin: 6px 0 2px; font-size: 11.5px; }
+.insp-fit summary { cursor: pointer; color: var(--muted); }
+.insp-fit textarea { width: 100%; box-sizing: border-box; margin: 6px 0 4px; padding: 5px 7px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--bg); color: var(--text); font: 11.5px var(--mono); resize: vertical; }
+.fit-out p { margin: 6px 0 2px; }
+.fit-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 8px; padding: 2px 0; }
+.fit-head { color: var(--faint); }
+.fit-good { color: #3fcf8e; font-weight: 600; }
+.fit-bad { color: var(--faint); }
 .sw-title { font-size: 12px; margin: 8px 0 4px; }
 .st-pace { stroke: var(--faint); stroke-dasharray: 4 4; }
 .st-axis { stroke: var(--faint); }
@@ -1176,6 +1208,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .flow-products input { width: 46px; }
 .flow-num { width: 48px; margin: 0 3px; }
 .sc-bar.flow-bar input.flow-num { width: 52px; flex: none; min-width: 0; }
+#tl-view-stats .flow-bar { flex-wrap: wrap; }
+.sc-bar .chip-btn, .sc-progress .chip-btn { white-space: nowrap; }
+#tl-view-stats .flow-bar input.flow-num { width: 64px; flex: none; min-width: 0; }
 .sc-bar.flow-bar label { display: inline-flex; align-items: center; white-space: nowrap; }
 
 /* The site's drawing. */

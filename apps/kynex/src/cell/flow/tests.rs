@@ -175,38 +175,138 @@ fn a_station_s_time_set_on_its_equipment_is_its_role_s() {
     assert_eq!(resized.props[0].1["cycle"], 20.0, "{:?}", resized.props);
 }
 
+/// A source at random and one server at random, the queue without end: as
+/// queueing theory has it (M/M/1) — ρ busy, ρ/(1 − ρ) in it on average.
 #[test]
-fn times_vary_as_their_distribution_says_and_repeat_for_a_seed() {
-    let mut cell = Cell::default();
-    let sample = |cell: &mut Cell, dist: u32, spread: f64| -> (f64, f64) {
-        let xs: Vec<f64> = (0..40000).map(|_| cell.draw(60.0, dist, spread)).collect();
-        let mean = xs.iter().sum::<f64>() / xs.len() as f64;
-        let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / xs.len() as f64;
-        (mean, var.sqrt())
+fn a_random_line_queues_as_theory_says() {
+    let (doc, mut cell, u) = line(&[
+        (
+            "flow_source",
+            0.0,
+            json!({"feed": 10.0, "dist": 4, "capacity": 1000}),
+        ),
+        (
+            "flow_station",
+            2.0,
+            json!({"cycle": 7.0, "dist": 4, "capacity": 1000}),
+        ),
+        ("flow_sink", 4.0, json!({})),
+    ]);
+    link(&mut cell, &doc, u[0], &[u[1]]);
+    link(&mut cell, &doc, u[1], &[u[2]]);
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
+    let hours = 60.0 * 3600.0;
+    cell.tick(&doc, 0.0, Instant::now());
+    cell.tick(&doc, hours, Instant::now());
+    let s = cell.flow_summary();
+    let busy = cell.stations[&u[1]].busy / hours;
+    assert!((busy - 0.7).abs() < 0.02, "{busy}");
+    // The time in it 7/(1 − 0.7) = 23.3 s, and the two moves between the
+    // three pieces, 2 m each at 1 m/s.
+    let moves = {
+        let at = |o: u64| {
+            Cell::dock(
+                &doc,
+                cell.components.iter().find(|c| c.object == o).unwrap(),
+            )
+            .unwrap()
+            .0
+        };
+        at(u[0]).distance(at(u[1])) + at(u[1]).distance(at(u[2]))
     };
-    cell.seed_flow(7);
-    // Fixed; uniform ±10 (σ 10/√3); triangular ±10 (σ 10/√6); normal σ 5;
-    // exponential (σ the mean).
-    for (dist, spread, sd) in [
-        (0, 10.0, 0.0),
-        (1, 10.0, 10.0 / 3f64.sqrt()),
-        (2, 10.0, 10.0 / 6f64.sqrt()),
-        (3, 5.0, 5.0),
-        (4, 0.0, 60.0),
-    ] {
-        let (m, s) = sample(&mut cell, dist, spread);
-        assert!((m - 60.0).abs() < 0.02 * 60.0, "{dist}: mean {m}");
-        assert!(
-            (s - sd).abs() < 0.03 * sd.max(1.0),
-            "{dist}: sd {s}, not {sd}"
+    let lead = s["lead_mean"].as_f64().unwrap() - moves;
+    assert!((lead / 23.33 - 1.0).abs() < 0.1, "{lead}");
+}
+
+/// One station changed, the others draw the times they had: two runs with
+/// one seed differ by the change alone.
+#[test]
+fn a_change_at_one_station_leaves_the_others_their_luck() {
+    let times = |cycle: f64| {
+        let (doc, mut cell, u) = line(&[
+            ("flow_source", 0.0, json!({"feed": 20.0, "dist": 4})),
+            (
+                "flow_station",
+                2.0,
+                json!({"cycle": cycle, "dist": 5, "spread": 3.0, "scrap": 0.2}),
+            ),
+            (
+                "flow_station",
+                4.0,
+                json!({"cycle": 5.0, "dist": 7, "spread": 2.0}),
+            ),
+            ("flow_sink", 6.0, json!({})),
+        ]);
+        for w in u.windows(2) {
+            link(&mut cell, &doc, w[0], &[w[1]]);
+        }
+        ask(
+            &mut cell,
+            &doc,
+            json!({"op": "flow", "action": "start", "seed": 9}),
         );
-    }
-    // One seed, one sequence.
-    cell.seed_flow(42);
-    let a: Vec<f64> = (0..5).map(|_| cell.draw(10.0, 4, 0.0)).collect();
-    cell.seed_flow(42);
-    let b: Vec<f64> = (0..5).map(|_| cell.draw(10.0, 4, 0.0)).collect();
-    assert_eq!(a, b);
+        cell.tick(&doc, 0.0, Instant::now());
+        cell.tick(&doc, 4000.0, Instant::now());
+        let s = &cell.stations;
+        (
+            s[&u[0]].made,
+            s[&u[1]].bad,
+            s[&u[2]].busy / s[&u[2]].made as f64,
+        )
+    };
+    let (slow, quick) = (times(8.0), times(6.0));
+    // As many came in, as many were scrapped, the second's times the same
+    // but for one in hand.
+    assert_eq!(slow.0, quick.0);
+    assert_eq!(slow.1, quick.1);
+    assert!((slow.2 - quick.2).abs() < 0.05, "{slow:?} {quick:?}");
+}
+
+/// Repairs of a set variation, and breakdowns that come as a machine wears
+/// out: as long between them, less by chance.
+#[test]
+fn wear_breaks_a_machine_down_more_evenly_than_chance() {
+    let gaps = |props: Value| {
+        let mut cell = Cell::default();
+        let mut c = Component {
+            object: 5,
+            name: "s".into(),
+            kind: Kind::Station,
+            props: Props::for_kind(Kind::Station),
+            io: BTreeMap::new(),
+            plc: BTreeMap::new(),
+            mirror: None,
+        };
+        c.props.update(&props);
+        let xs: Vec<(f64, f64)> = (0..20000)
+            .map(|_| (cell.next_failure(&c), cell.next_repair(&c)))
+            .collect();
+        let of = |f: fn(&(f64, f64)) -> f64| {
+            let m = xs.iter().map(f).sum::<f64>() / xs.len() as f64;
+            let v = xs.iter().map(|x| (f(x) - m).powi(2)).sum::<f64>() / xs.len() as f64;
+            (m, v.sqrt() / m)
+        };
+        (of(|x| x.0), of(|x| x.1))
+    };
+    let (fail, repair) = gaps(json!({"mtbf": 3600.0, "mttr": 300.0}));
+    assert!(
+        (fail.0 / 3600.0 - 1.0).abs() < 0.03 && (fail.1 - 1.0).abs() < 0.04,
+        "{fail:?}"
+    );
+    assert!(
+        (repair.0 / 300.0 - 1.0).abs() < 0.03 && (repair.1 - 1.0).abs() < 0.04,
+        "{repair:?}"
+    );
+    let (fail, repair) =
+        gaps(json!({"mtbf": 3600.0, "mttr": 300.0, "fail_shape": 3.0, "mttr_cv": 0.3}));
+    assert!(
+        (fail.0 / 3600.0 - 1.0).abs() < 0.02 && (fail.1 - 0.363).abs() < 0.02,
+        "{fail:?}"
+    );
+    assert!(
+        (repair.0 / 300.0 - 1.0).abs() < 0.02 && (repair.1 - 0.3).abs() < 0.02,
+        "{repair:?}"
+    );
 }
 
 #[test]
@@ -1622,4 +1722,131 @@ fn timed_flow_auto_stops_and_tracks_blocked_and_starved_shares() {
         st1["starved"].as_f64().unwrap_or(0.0) >= 0.0,
         "station OEE should include starved share: {st1}"
     );
+}
+
+/// The figures over time: what was in it on average is the rate out times
+/// the time each took (Little's law); that time is work, way and wait; and
+/// what stood at each piece adds up.
+#[test]
+fn the_figures_of_a_run_add_up() {
+    let (doc, mut cell, u) = line(&[
+        (
+            "flow_source",
+            0.0,
+            json!({"feed": 10.0, "dist": 4, "capacity": 1000}),
+        ),
+        ("flow_buffer", 2.0, json!({"capacity": 3})),
+        (
+            "flow_station",
+            4.0,
+            json!({"cycle": 7.0, "dist": 4, "capacity": 1, "power": 10.0, "standby": 2.0}),
+        ),
+        ("flow_sink", 6.0, json!({})),
+    ]);
+    for w in u.windows(2) {
+        link(&mut cell, &doc, w[0], &[w[1]]);
+    }
+    ask(
+        &mut cell,
+        &doc,
+        json!({"op": "flow_settings", "tariff": 200.0, "carbon": 0.5}),
+    );
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
+    let seconds = 40.0 * 3600.0;
+    cell.tick(&doc, 0.0, Instant::now());
+    cell.tick(&doc, seconds, Instant::now());
+    let s = cell.flow_summary();
+    let f = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("{v}"));
+    assert!((f(&s["elapsed"]) - seconds).abs() < 1e-6);
+    let (wip, rate, lead) = (
+        f(&s["wip_mean"]),
+        f(&s["per_hour"]) / 3600.0,
+        f(&s["lead_mean"]),
+    );
+    assert!(
+        (wip / (rate * lead) - 1.0).abs() < 0.01,
+        "{wip} {rate} {lead}"
+    );
+    // Work, way and wait make up its time; the work is the station's.
+    let l = &s["lead"];
+    let (worked, carried, waited) = (f(&l["worked"]), f(&l["carried"]), f(&l["waited"]));
+    assert!((worked + carried + waited - lead).abs() < 1e-6);
+    let station = &cell.stations[&u[2]];
+    assert!(
+        (worked - station.busy / station.good as f64).abs() < 0.05,
+        "{l}"
+    );
+    assert!((f(&l["efficiency"]) - worked / lead).abs() < 1e-9);
+    assert!(f(&l["p50"]) < lead && lead < f(&l["p90"]) && f(&l["p90"]) < f(&l["p95"]));
+    // At each piece and on the way between: all there was.
+    let held = s["held"].as_array().unwrap();
+    let stood: f64 = held.iter().map(|h| f(&h["mean"])).sum();
+    assert!((stood + rate * carried - wip).abs() < 0.02, "{stood} {wip}");
+    let buffer = held.iter().find(|h| h["kind"] == "buffer").unwrap();
+    assert_eq!(buffer["most"], 3);
+    // Full with five or more in the queue all told — one at work, one next,
+    // three here —: 0.7⁵ of the time.
+    let full = f(&buffer["full"]);
+    assert!((full - 0.7f64.powi(5)).abs() < 0.03, "{buffer}");
+    // Ten kilowatts at work, two standing by.
+    let kwh = (station.busy * 10.0 + (seconds - station.busy) * 2.0) / 3600.0;
+    let p = &s["power"];
+    assert!((f(&p["kwh"]) / kwh - 1.0).abs() < 1e-9, "{p} {kwh}");
+    assert!(
+        (f(&p["cost"]) - kwh * 200.0).abs() < 1e-6 && (f(&p["carbon"]) - kwh * 0.5).abs() < 1e-6
+    );
+    assert!((f(&s["cost"]["power"]) - kwh * 200.0 / 40.0).abs() < 1e-6);
+}
+
+/// Stopped, its time does not go on though the clock does: the rate stays
+/// what it was.
+#[test]
+fn a_flow_stopped_keeps_its_figures() {
+    let (doc, mut cell, u) = line(&[
+        ("flow_source", 0.0, json!({"feed": 5.0})),
+        ("flow_sink", 2.0, json!({})),
+    ]);
+    link(&mut cell, &doc, u[0], &[u[1]]);
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
+    cell.tick(&doc, 0.0, Instant::now());
+    cell.tick(&doc, 600.0, Instant::now());
+    let rate = cell.flow_summary()["per_hour"].clone();
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "stop"}));
+    cell.tick(&doc, 6000.0, Instant::now());
+    assert_eq!(cell.flow_summary()["per_hour"], rate);
+    assert_eq!(cell.flow_summary()["elapsed"], 600.0);
+}
+
+/// What is done at a station and waits for an AMR that never comes is told
+/// apart from what waits to be worked on; with only so many let in, the
+/// station is full of them.
+#[test]
+fn what_waits_to_be_carried_is_told_apart() {
+    let (doc, mut cell, u) = line(&[
+        ("flow_source", 0.0, json!({"feed": 10.0})),
+        (
+            "flow_station",
+            3.0,
+            json!({"cycle": 5.0, "capacity": 2, "holds": 2, "carrier": 1}),
+        ),
+        ("flow_sink", 6.0, json!({})),
+    ]);
+    link(&mut cell, &doc, u[0], &[u[1]]);
+    link(&mut cell, &doc, u[1], &[u[2]]);
+    ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
+    cell.tick(&doc, 0.0, Instant::now());
+    cell.tick(&doc, 2000.0, Instant::now());
+    let s = cell.flow_summary();
+    let held = s["held"].as_array().unwrap();
+    let station = held.iter().find(|h| h["kind"] == "station").unwrap();
+    let f = |key: &str| station[key].as_f64().unwrap();
+    assert_eq!(station["most"], 2);
+    assert!(
+        f("leaving") > 1.95 && f("leaving") <= f("mean"),
+        "{station}"
+    );
+    assert!(f("full") > 0.97, "{station}");
+    // Nothing waits to be taken on at the source but for the station.
+    let source = held.iter().find(|h| h["kind"] == "source").unwrap();
+    assert_eq!(source["leaving"], 0.0);
 }

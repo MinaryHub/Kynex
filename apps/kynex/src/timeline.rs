@@ -15,6 +15,9 @@ pub struct Now {
     pub name: String,
     pub group: &'static str,
     pub activity: &'static str,
+    /// How many cycles it has finished, all told: two cycles straight after
+    /// one another are two, not one twice as long.
+    pub cycles: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,13 +33,60 @@ struct Lane {
     name: String,
     group: &'static str,
     spans: Vec<Span>,
-    archived_cuts: usize,
+    /// Cycles as last told, and those finished since the record began.
+    cycles: u64,
+    made: u64,
     archived_totals: Vec<(&'static str, f64)>,
 }
 
+/// What a lane does that is not told of.
+const IDLE: &str = "idle";
+
+impl Lane {
+    /// It does `activity` at `time`, `anew` if it is not the same going on:
+    /// another cycle of it.
+    fn does(&mut self, start: f64, time: f64, activity: &'static str, anew: bool) {
+        match self.spans.last_mut() {
+            Some(last) if last.activity == activity && !anew => last.to = time,
+            // Changed again at the moment it began: that is what it is.
+            Some(last) if last.from >= time => {
+                last.activity = activity;
+                last.to = time;
+            }
+            Some(last) => {
+                last.to = time;
+                self.spans.push(Span {
+                    from: time,
+                    to: time,
+                    activity,
+                });
+                if self.spans.len() > MAX_LANE_SPANS {
+                    let drop_n = MAX_LANE_SPANS / 2;
+                    for old in self.spans.drain(..drop_n) {
+                        let d = old.to - old.from;
+                        match self
+                            .archived_totals
+                            .iter_mut()
+                            .find(|(a, _)| *a == old.activity)
+                        {
+                            Some((_, t)) => *t += d,
+                            None => self.archived_totals.push((old.activity, d)),
+                        }
+                    }
+                }
+            }
+            None => self.spans.push(Span {
+                from: start,
+                to: time,
+                activity,
+            }),
+        }
+    }
+}
+
 /// Maximum recent spans kept per lane in JSON broadcasts; older spans fold
-/// into `archived_cuts` and `archived_totals` so long 300x runs never grow
-/// unbounded in memory while KPI totals remain exact.
+/// into `archived_totals` so long 300x runs never grow unbounded in memory
+/// while KPI totals remain exact.
 const MAX_LANE_SPANS: usize = 4096;
 
 /// The record of a run, from when it started.
@@ -48,9 +98,6 @@ pub struct Timeline {
     /// Whether the run has ended: nothing more is recorded.
     ended: bool,
 }
-
-/// Activities that count as a machine making parts.
-const CUTTING: &str = "cut";
 
 impl Timeline {
     /// A record starting at `time`.
@@ -72,60 +119,54 @@ impl Timeline {
         self.ended
     }
 
-    /// What every lane is doing at `time`.
+    /// What every lane is doing at `time`. One not told of is idle: a robot
+    /// has a program only while it carries something.
     pub fn sample(&mut self, time: f64, now: Vec<Now>) {
         if self.ended || time < self.now {
             return;
         }
-        for n in now {
-            let lane = match self.lanes.iter_mut().position(|l| l.key == n.key) {
-                Some(i) => &mut self.lanes[i],
-                None => {
-                    self.lanes.push(Lane {
-                        key: n.key,
-                        name: n.name,
-                        group: n.group,
-                        spans: Vec::new(),
-                        archived_cuts: 0,
-                        archived_totals: Vec::new(),
-                    });
-                    self.lanes.last_mut().unwrap()
-                }
+        let first = self.lanes.is_empty();
+        let mut seen = vec![false; self.lanes.len()];
+        for (k, n) in now.into_iter().enumerate() {
+            // Told of in the same order each time, mostly.
+            let at = if self.lanes.get(k).is_some_and(|l| l.key == n.key) {
+                Some(k)
+            } else {
+                self.lanes.iter().position(|l| l.key == n.key)
             };
-            match lane.spans.last_mut() {
-                Some(last) if last.activity == n.activity => last.to = time,
-                Some(last) => {
-                    last.to = time;
-                    lane.spans.push(Span {
-                        from: time,
-                        to: time,
-                        activity: n.activity,
-                    });
-                    if lane.spans.len() > MAX_LANE_SPANS {
-                        let drop_n = MAX_LANE_SPANS / 2;
-                        for old in lane.spans.drain(..drop_n) {
-                            if old.activity == CUTTING {
-                                lane.archived_cuts += 1;
-                            }
-                            let d = old.to - old.from;
-                            match lane
-                                .archived_totals
-                                .iter_mut()
-                                .find(|(a, _)| *a == old.activity)
-                            {
-                                Some((_, t)) => *t += d,
-                                None => lane.archived_totals.push((old.activity, d)),
-                            }
-                        }
-                    }
-                }
-                None => lane.spans.push(Span {
-                    // A lane first seen late was doing this since the start.
-                    from: self.start,
-                    to: time,
-                    activity: n.activity,
-                }),
-            }
+            let i = at.unwrap_or_else(|| {
+                self.lanes.push(Lane {
+                    key: n.key,
+                    name: n.name,
+                    group: n.group,
+                    // First seen when the others were, it was doing this
+                    // since the start; later, it was idle until now.
+                    spans: if first {
+                        Vec::new()
+                    } else {
+                        vec![Span {
+                            from: self.start,
+                            to: time,
+                            activity: IDLE,
+                        }]
+                    },
+                    cycles: n.cycles,
+                    made: 0,
+                    archived_totals: Vec::new(),
+                });
+                seen.push(true);
+                self.lanes.len() - 1
+            });
+            seen[i] = true;
+            let lane = &mut self.lanes[i];
+            // Another cycle done since — or the count begun again.
+            let more = n.cycles.saturating_sub(lane.cycles);
+            lane.made += more;
+            lane.cycles = n.cycles;
+            lane.does(self.start, time, n.activity, more > 0);
+        }
+        for (lane, _) in self.lanes.iter_mut().zip(seen).filter(|(_, seen)| !seen) {
+            lane.does(self.start, time, IDLE, false);
         }
         self.now = time;
     }
@@ -135,19 +176,14 @@ impl Timeline {
         self.now - self.start
     }
 
-    /// Cycles the machines finished: cuts that ended before now.
-    pub fn parts_made(&self) -> usize {
-        self.lanes
-            .iter()
-            .map(|l| {
-                l.archived_cuts
-                    + l.spans
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, s)| s.activity == CUTTING && *i + 1 < l.spans.len())
-                        .count()
-            })
-            .sum()
+    /// The spans kept, all lanes'.
+    pub fn spans(&self) -> usize {
+        self.lanes.iter().map(|l| l.spans.len()).sum()
+    }
+
+    /// Cycles the machines have finished since the record began.
+    pub fn parts_made(&self) -> u64 {
+        self.lanes.iter().map(|l| l.made).sum()
     }
 
     /// Each lane's seconds per activity.
@@ -180,6 +216,7 @@ impl Timeline {
                     "key": l.key,
                     "name": l.name,
                     "group": l.group,
+                    "cycles": l.made,
                     "spans": l.spans.iter().map(|s| json!([s.from - self.start, s.to - self.start, s.activity])).collect::<Vec<_>>(),
                     "totals": totals.iter().map(|(a, t)| (a.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
                     "shares": totals.iter().map(|(a, t)| (a.to_string(), json!(share(*t)))).collect::<serde_json::Map<_, _>>(),
@@ -193,47 +230,88 @@ impl Timeline {
 mod tests {
     use super::*;
 
-    fn now(key: &str, group: &'static str, activity: &'static str) -> Now {
+    fn now(key: &str, group: &'static str, activity: &'static str, cycles: u64) -> Now {
         Now {
             key: key.into(),
             name: key.into(),
             group,
             activity,
+            cycles,
         }
+    }
+
+    #[test]
+    fn a_robot_not_told_of_is_idle() {
+        let mut t = Timeline::new(0.0);
+        let cnc = || now("cnc", "machine", "cut", 0);
+        let robot = || now("robot", "robot", "move", 0);
+        t.sample(0.0, vec![cnc()]);
+        // Carries from 10 to 14 s, rests, carries again from 34 to 40 s.
+        t.sample(10.0, vec![robot(), cnc()]);
+        t.sample(14.0, vec![cnc()]);
+        t.sample(34.0, vec![robot(), cnc()]);
+        t.sample(40.0, vec![cnc()]);
+        let v = t.to_json();
+        let lane = v["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["key"] == "robot")
+            .unwrap();
+        assert_eq!(lane["totals"]["move"], 10.0);
+        assert_eq!(lane["totals"]["idle"], 30.0);
+        assert_eq!(lane["shares"]["move"], 0.25);
     }
 
     #[test]
     fn spans_follow_what_each_lane_does() {
         let mut t = Timeline::new(10.0);
-        t.sample(
-            10.0,
-            vec![now("cnc", "machine", "idle"), now("robot", "robot", "move")],
-        );
-        t.sample(
-            12.0,
-            vec![now("cnc", "machine", "cut"), now("robot", "robot", "wait")],
-        );
-        t.sample(
-            20.0,
-            vec![now("cnc", "machine", "cut"), now("robot", "robot", "wait")],
-        );
-        t.sample(
-            22.0,
-            vec![now("cnc", "machine", "idle"), now("robot", "robot", "move")],
-        );
-        t.sample(
-            30.0,
-            vec![now("cnc", "machine", "cut"), now("robot", "robot", "wait")],
-        );
+        for (at, cnc, cycles, robot) in [
+            (10.0, "idle", 4, "move"),
+            (12.0, "cut", 4, "wait"),
+            (20.0, "cut", 4, "wait"),
+            (22.0, "idle", 5, "move"),
+            (30.0, "cut", 5, "wait"),
+        ] {
+            t.sample(
+                at,
+                vec![
+                    now("cnc", "machine", cnc, cycles),
+                    now("robot", "robot", robot, 0),
+                ],
+            );
+        }
         let j = t.to_json();
         assert_eq!(j["elapsed"], 20.0);
         let cnc = &j["lanes"][0];
         assert_eq!(cnc["spans"][1], json!([2.0, 12.0, "cut"]));
-        // Cut from 12 to 22, and again from 30: one finished.
+        // Cut from 12 to 22, and again from 30: one finished. The four
+        // before the record began are not counted.
         assert_eq!(j["parts"], 1);
         assert!((cnc["shares"]["cut"].as_f64().unwrap() - 0.5).abs() < 1e-9);
         assert!((j["per_hour"].as_f64().unwrap() - 180.0).abs() < 1e-9);
         let robot = &j["lanes"][1];
         assert!((robot["totals"]["wait"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cycles_straight_after_one_another_are_each_their_own() {
+        let mut t = Timeline::new(0.0);
+        for (at, cycles) in [(0.0, 0), (10.0, 1), (20.0, 2), (25.0, 2)] {
+            t.sample(at, vec![now("cnc", "machine", "cut", cycles)]);
+        }
+        let j = t.to_json();
+        assert_eq!(j["parts"], 2);
+        assert_eq!(
+            j["lanes"][0]["spans"],
+            json!([[0.0, 10.0, "cut"], [10.0, 20.0, "cut"], [20.0, 25.0, "cut"]])
+        );
+        // Told twice at one moment, the last said is what it does from then.
+        t.sample(30.0, vec![now("cnc", "machine", "blocked", 3)]);
+        t.sample(30.0, vec![now("cnc", "machine", "idle", 3)]);
+        t.sample(31.0, vec![now("cnc", "machine", "idle", 3)]);
+        let spans = t.to_json()["lanes"][0]["spans"].clone();
+        assert_eq!(spans.as_array().unwrap().len(), 4);
+        assert_eq!(spans[3], json!([30.0, 31.0, "idle"]));
     }
 }

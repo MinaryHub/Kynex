@@ -541,7 +541,9 @@ pub struct Props {
     /// Process flow: how a station's cycle and a source's feed vary about
     /// their mean: fixed (0), uniform (1) or triangular (2) within
     /// `spread` either side, normal (3) with `spread` its standard
-    /// deviation, exponential (4) about the mean alone (see `flow::draw`).
+    /// deviation, exponential (4) about the mean alone, lognormal (5),
+    /// gamma (6) or Weibull (7) with `spread` theirs too (see
+    /// `chance::draw`).
     pub dist: u32,
     pub spread: f64,
     /// A station's breakdowns: the mean time it works between them and the
@@ -550,6 +552,18 @@ pub struct Props {
     pub mtbf: f64,
     pub mttr: f64,
     pub scrap: f64,
+    /// How its breakdowns come: the shape of the Weibull their times are
+    /// drawn from — under 1 it fails young, over 1 as it wears out (0: 1,
+    /// whenever, the exponential) —; and how much repairs vary, their
+    /// deviation over their mean, lognormal (0: exponential).
+    pub fail_shape: f64,
+    pub mttr_cv: f64,
+    /// What it draws at work and standing by, kilowatts (0: not counted).
+    pub power: f64,
+    pub standby: f64,
+    /// An AMR's pull away and braking, metres a second each second (0: at
+    /// its speed at once, as projects from before it was known have it).
+    pub accel: f64,
     /// A station's change-over: seconds before a part of another product
     /// than the last it worked on.
     pub setup: f64,
@@ -649,6 +663,11 @@ impl Default for Props {
             mtbf: 0.0,
             mttr: 0.0,
             scrap: 0.0,
+            fail_shape: 0.0,
+            mttr_cv: 0.0,
+            power: 0.0,
+            standby: 0.0,
+            accel: 0.0,
             setup: 0.0,
             look: 0,
             policy: 0,
@@ -733,6 +752,20 @@ impl Props {
         }
     }
 
+    /// The settings of one newly placed: the typical ones, and those a
+    /// project from before them has not, and must go on without.
+    pub fn placed(kind: Kind) -> Self {
+        let typical = Self::for_kind(kind);
+        match kind {
+            // Half a metre a second each second: a loaded AMR's usual.
+            Kind::Amr => Self {
+                accel: 0.5,
+                ..typical
+            },
+            _ => typical,
+        }
+    }
+
     /// Takes the settings `v` names, held to sensible ranges.
     fn update(&mut self, v: &Value) {
         let time = |key: &str, now: f64| v[key].as_f64().map_or(now, |x| x.clamp(0.0, 3600.0));
@@ -795,9 +828,9 @@ impl Props {
         self.holds = v["holds"]
             .as_f64()
             .map_or(self.holds, |x| x.round().clamp(0.0, 100.0) as u32);
-        self.dist = v["dist"]
-            .as_f64()
-            .map_or(self.dist, |x| x.round().clamp(0.0, 4.0) as u32);
+        self.dist = v["dist"].as_f64().map_or(self.dist, |x| {
+            x.round().clamp(0.0, chance::LAST as f64) as u32
+        });
         self.spread = v["spread"]
             .as_f64()
             .map_or(self.spread, |x| x.clamp(0.0, 36000.0));
@@ -809,6 +842,17 @@ impl Props {
         self.scrap = v["scrap"]
             .as_f64()
             .map_or(self.scrap, |x| x.clamp(0.0, 1.0));
+        let within =
+            |key: &str, now: f64, most: f64| v[key].as_f64().map_or(now, |x| x.clamp(0.0, most));
+        self.fail_shape = within("fail_shape", self.fail_shape, 10.0);
+        // A shape so near none is none: no Weibull is drawn from it.
+        if self.fail_shape < 0.2 {
+            self.fail_shape = 0.0;
+        }
+        self.mttr_cv = within("mttr_cv", self.mttr_cv, 5.0);
+        self.power = within("power", self.power, 1.0e5);
+        self.standby = within("standby", self.standby, 1.0e5);
+        self.accel = within("accel", self.accel, 10.0);
         self.gather = v["gather"]
             .as_f64()
             .map_or(self.gather, |x| x.clamp(0.0, 36000.0));
@@ -905,6 +949,11 @@ impl Props {
         v["reverse"] = json!(self.reverse);
         v["gather"] = json!(self.gather);
         v["pm_time"] = json!(self.pm_time);
+        v["fail_shape"] = json!(self.fail_shape);
+        v["mttr_cv"] = json!(self.mttr_cv);
+        v["power"] = json!(self.power);
+        v["standby"] = json!(self.standby);
+        v["accel"] = json!(self.accel);
         v
     }
 }
@@ -1115,6 +1164,8 @@ pub struct Part {
     /// Marked defective at a station with a rework/reject route configured:
     /// routed exclusively to that station's rework target instead of normal next.
     pub defective: bool,
+    /// Its time in the flow so far: worked on, and on its way.
+    pub spent: figures::Spent,
 }
 
 impl Part {
@@ -1342,6 +1393,11 @@ pub struct Cell {
     /// time it last said it changed while running.
     last_tick: Option<f64>,
     last_report: Option<Instant>,
+    /// The shortest step it is moved on by now (see `events`); and whether
+    /// something was asked of it since it was last moved on, to be begun
+    /// from then and not from the step after.
+    least: f64,
+    fresh: bool,
     /// Each feeding conveyor's seconds since it last put a part on.
     fed: BTreeMap<u64, f64>,
     /// Whether a conveyor carried a part on its last step.
@@ -1383,9 +1439,11 @@ pub struct Cell {
     /// the pair: in which layout (see `flow::Docks`), and why. Parts go
     /// another way until it changes — a machine or a robot moved.
     unreachable: BTreeMap<(u64, u64), (u64, String)>,
-    /// The flow's random numbers: drawn in turn from its seed, the same
-    /// run after run for one seed.
-    rng: u64,
+    /// The seed of the flow's random numbers, and the stream of each thing
+    /// that varies, drawn from it as first asked for (see `chance`): the
+    /// same run after run for one seed.
+    seed: u64,
+    streams: BTreeMap<(u64, chance::For), chance::Stream>,
     /// Products: each source's mix, by product; each station's time for
     /// each (0: its own); the products each link of the flow takes (none:
     /// all); and the calendar and warm-up (see `flow`).
@@ -1411,6 +1469,8 @@ pub struct Cell {
     /// shelves, as found for the scene at a version with these
     /// components: found again only when either changes.
     docks_seen: Option<flow::Docks>,
+    /// Where each is come up to by people, for the scene at its version.
+    stands: RefCell<(u64, BTreeMap<u64, fleet::Stand>)>,
     warmed: bool,
     just_warmed: bool,
     flow_start: Option<f64>,
@@ -1599,6 +1659,8 @@ struct Rover {
     legs: Vec<Leg>,
     /// How far it has walked, metres: a person's stride is drawn from it.
     walked: f64,
+    /// An AMR's speed now, metres a second.
+    v: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1630,10 +1692,6 @@ fn pose_of(at: DVec3, yaw: f64) -> DAffine3 {
 fn turn_between(from: f64, to: f64) -> f64 {
     (to - from + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
-
-/// The longest step the cell is worked out over at once, seconds of the
-/// simulation's clock: however fast it runs, it is stepped no coarser.
-const MOST_STEP: f64 = 0.2;
 
 /// How often a running cell tells the viewers how it is getting on.
 const REPORT: Duration = Duration::from_millis(100);
@@ -2050,6 +2108,9 @@ impl Cell {
                         c.plc = plc_of(&saved["plc"]);
                         c.mirror = mirror_of(&saved["mirror"]);
                         c.kind = kind;
+                        // What was not known when it was saved, as it was
+                        // then: not what one newly placed has.
+                        c.props = Props::for_kind(kind);
                         c.props.update(&saved["props"]);
                         self.changed = true;
                     }
@@ -2658,7 +2719,7 @@ impl Cell {
             object,
             name,
             kind,
-            props: Props::for_kind(kind),
+            props: Props::placed(kind),
             io: BTreeMap::new(),
             plc: BTreeMap::new(),
             mirror: None,
@@ -2980,6 +3041,7 @@ impl Cell {
         self.slots
             .retain(|part, (comp, _)| !gone.contains(comp) && live_parts.contains(part));
         self.docks_seen = None;
+        self.stands.take();
         self.door_stations = None;
 
         if self.components.len() != before_comp
@@ -3190,6 +3252,7 @@ impl Cell {
             rail: None,
             pair: None,
             defective: false,
+            spent: figures::Spent::default(),
         });
         self.changed = true;
     }
@@ -3202,6 +3265,7 @@ impl Cell {
     /// Takes one request from the page. `doc` is the scene as shown: the
     /// robots where they are posed. Returns the answer.
     pub fn handle(&mut self, doc: &Document, body: &str) -> String {
+        self.fresh = true;
         match self.take(doc, body) {
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "error": e }),
@@ -3566,7 +3630,9 @@ impl Cell {
             // The process flow: started, stopped, reset; where a part of it
             // sends its parts.
             "flow" => {
-                if let Some(seed) = req["seed"].as_u64() {
+                // Its seed is a run's from its start: gone on with after a
+                // stop, it draws on where it was, not the same again.
+                if let Some(seed) = req["seed"].as_u64().filter(|_| self.flow_start.is_none()) {
                     self.seed_flow(seed);
                 }
                 let action = req["action"].as_str().unwrap_or("");
@@ -3581,6 +3647,18 @@ impl Cell {
                         self.flow_until = None;
                     }
                 }
+            }
+            // Which distribution measured times fit: nothing is changed.
+            "fit_times" => {
+                let times: Vec<f64> = req["times"]
+                    .as_array()
+                    .ok_or("실측 시간(times)이 없습니다")?
+                    .iter()
+                    .map(|x| x.as_f64().unwrap_or(f64::NAN))
+                    .collect();
+                let mut found = chance::fit(&times)?;
+                found["ok"] = json!(true);
+                return Ok(found);
             }
             "amr_lanes" => {
                 let next = req["next"]
@@ -4524,24 +4602,11 @@ impl Cell {
         if self.components.iter().any(|c| c.props.carrier > 0) {
             self.carriers_from_senders();
         }
-        // In steps of at most `MOST_STEP`: run fast, the clock goes on
-        // seconds between two looks, and the cell worked out over them at
-        // once would jump — an AMR past a stop, a part past its station.
-        let from = self.last_tick.unwrap_or(sim).min(sim);
-        let steps = ((sim - from) / MOST_STEP).ceil().max(1.0) as usize;
-        let (mut moving, mut finished) = (false, false);
-        for k in 1..=steps {
-            let t = if k == steps {
-                sim
-            } else {
-                from + (sim - from) * k as f64 / steps as f64
-            };
-            let dt = self.last_tick.map_or(0.0, |last| (t - last).max(0.0));
-            self.last_tick = Some(t);
-            let (m, f) = self.step(doc, dt);
-            moving |= m;
-            finished |= f;
-        }
+        // Stopping at each thing due on the way (see `events`): run fast,
+        // the clock goes on seconds between two looks, and the cell worked
+        // out over them at once would jump — an AMR past a stop, a part past
+        // its station.
+        let (moving, finished) = self.advance(doc, sim);
         let due = self
             .last_report
             .is_none_or(|t| now.duration_since(t) >= REPORT);
@@ -4579,6 +4644,7 @@ impl Cell {
     /// or ran, and whether a state changed: a door reaching its end, a
     /// cycle ending.
     fn step(&mut self, doc: &Document, dt: f64) -> (bool, bool) {
+        self.accrue(dt);
         // Each axis as it stood, and its box: what stands on it goes with it.
         let axes_before: Vec<(u64, f64)> = self
             .components
@@ -4611,10 +4677,12 @@ impl Cell {
                 } else {
                     1.0
                 };
-                m.door = if m.opening {
-                    (m.door + pace).min(1.0)
+                m.door = if (target - m.door).abs() <= pace + events::EPS {
+                    target
+                } else if m.opening {
+                    m.door + pace
                 } else {
-                    (m.door - pace).max(0.0)
+                    m.door - pace
                 };
                 finished |= m.door == target;
             }
@@ -4627,17 +4695,19 @@ impl Cell {
                 } else {
                     1.0
                 };
-                m.chuck = if m.clamped {
-                    (m.chuck + pace).min(1.0)
+                m.chuck = if (target - m.chuck).abs() <= pace + events::EPS {
+                    target
+                } else if m.clamped {
+                    m.chuck + pace
                 } else {
-                    (m.chuck - pace).max(0.0)
+                    m.chuck - pace
                 };
                 finished |= m.chuck == target;
             }
             if let Some(t) = m.machining {
                 moving = true;
                 let t = t + dt;
-                if t >= c.props.cycle {
+                if t >= c.props.cycle - events::EPS {
                     m.machining = None;
                     m.cycles += 1;
                     finished = true;
@@ -4705,16 +4775,19 @@ impl Cell {
                 }
             }
         }
-        let (flowed, flow_changed) = self.flow_step(doc, dt);
-        moving |= flowed;
-        finished |= flow_changed;
-        let (carried, arrived) = self.convey(doc, dt);
+        // The time gone by first — what rides a belt or an AMR, a charge
+        // taken —; then what is due at its end. The other way round, a part
+        // put on a belt now would have ridden it since before it was there.
+        self.charge(doc, dt);
+        let (carried, come) = self.convey(doc, dt);
         self.conveying = carried;
         let (driven, stopped) = self.drive_on(doc, dt);
-        let recharged = self.fleet_care(doc, dt);
+        let (flowed, flow_changed) = self.flow_step(doc, dt);
+        let handed = self.hand_on(doc);
+        let sent = self.fleet_care(doc);
         (
-            moving || carried || driven,
-            finished || arrived || stopped || recharged,
+            moving || flowed || carried || driven,
+            finished || come || stopped || flow_changed || handed || sent,
         )
     }
 
@@ -4730,6 +4803,7 @@ impl Cell {
             yaw,
             legs: Vec::new(),
             walked: 0.0,
+            v: 0.0,
         })
     }
 
@@ -4797,9 +4871,9 @@ impl Cell {
 
     /// Moves each AMR on its way, and turns each positioner, by `dt`
     /// seconds, the parts on its top plate with it. Returns whether one
-    /// moved, and whether one arrived.
+    /// moved, and whether one arrived, or let go of a stop others wait for.
     fn drive_on(&mut self, doc: &Document, dt: f64) -> (bool, bool) {
-        let (mut moved, mut arrived) = (false, false);
+        let (mut moved, mut arrived, mut freed) = (false, false, false);
         let amrs: Vec<Component> = self
             .components
             .iter()
@@ -4823,90 +4897,135 @@ impl Cell {
         } else {
             self.decks(doc)
         };
+        let waited: HashSet<u64> = amrs
+            .iter()
+            .filter(|c| match self.rovers[&c.object].legs[0] {
+                Leg::Via(stop) => self.holds.get(&stop).is_some_and(|a| *a != c.object),
+                _ => false,
+            })
+            .map(|c| c.object)
+            .collect();
         for c in amrs {
             let deck = decks.iter().find(|d| d.object == c.object).cloned();
             let r = self.rovers.get_mut(&c.object).expect("an AMR on its way");
             let before = pose_of(r.at, r.yaw);
-            let mut left = dt;
-            while left > 1e-12 {
-                let Some(leg) = r.legs.first().copied() else {
-                    break;
-                };
+            // As far as its time goes; a leg of no length takes none. One
+            // that stood waiting for a stop sets out from now, the stop held
+            // until now.
+            let mut left = if waited.contains(&c.object) { 0.0 } else { dt };
+            while let Some(leg) = r.legs.first().copied() {
                 match leg {
                     Leg::Turn(to) => {
-                        let rate = match c.kind {
-                            Kind::Positioner => c.props.speed.max(1e-6),
-                            // A person turns round in a second.
-                            Kind::Operator => 3.0,
-                            _ => AMR_TURN,
-                        };
+                        let rate = events::turn_rate(&c);
                         let need = turn_between(r.yaw, to);
                         let can = rate * left;
-                        if need.abs() <= can {
-                            r.yaw = to;
-                            left -= need.abs() / rate;
-                            r.legs.remove(0);
-                        } else {
+                        if need.abs() > can + events::EPS {
                             r.yaw += can * need.signum();
-                            left = 0.0;
+                            break;
                         }
+                        r.yaw = to;
+                        left = (left - need.abs() / rate).max(0.0);
+                        r.legs.remove(0);
                     }
                     Leg::Walk(to) => {
                         let to = DVec3::new(to.x, to.y, r.at.z);
+                        let speed = c.props.speed.max(0.01);
                         let need = to.distance(r.at);
-                        let can = c.props.speed.max(0.01) * left;
-                        if need <= can {
-                            r.at = to;
-                            r.walked += need;
-                            left -= need / c.props.speed.max(0.01);
-                            r.legs.remove(0);
-                        } else {
+                        let can = speed * left;
+                        if need > can + events::EPS {
                             r.at += (to - r.at) / need * can;
                             r.walked += can;
-                            left = 0.0;
+                            break;
                         }
+                        r.at = to;
+                        r.walked += need;
+                        left = (left - need / speed).max(0.0);
+                        r.legs.remove(0);
                     }
                     Leg::Via(stop) => {
                         // Held by another: waits where it is.
                         if self.holds.get(&stop).is_some_and(|a| *a != c.object) {
                             self.blocked.insert(c.object, stop);
-                            left = 0.0;
-                            continue;
+                            break;
                         }
                         self.blocked.remove(&c.object);
-                        // Driving uses its battery; an empty battery stops it.
-                        if c.props.battery > 0.0 {
-                            let e = self.energy.entry(c.object).or_insert(1.0);
-                            if *e <= 0.0 && !self.charging.contains(&c.object) {
-                                self.flow_problem = Some(format!(
-                                    "AMR 배터리 방전: {}가 충전소에 닿지 못해 멈췄습니다",
-                                    c.name
-                                ));
-                                left = 0.0;
-                                continue;
-                            }
-                            *e = (*e - left / (c.props.battery * 60.0)).max(0.0);
+                        // An empty battery stops it.
+                        let drains = c.props.battery > 0.0;
+                        if drains
+                            && *self.energy.entry(c.object).or_insert(1.0) <= 0.0
+                            && !self.charging.contains(&c.object)
+                        {
+                            self.flow_problem = Some(format!(
+                                "AMR 배터리 방전: {}가 충전소에 닿지 못해 멈췄습니다",
+                                c.name
+                            ));
+                            r.v = 0.0;
+                            break;
                         }
                         self.holds.insert(stop, c.object);
-                        let Some(&(p, _)) = places.get(&stop) else {
+                        if !places.contains_key(&stop) {
                             r.legs.remove(0);
                             continue;
-                        };
-                        let to = DVec3::new(p.x, p.y, r.at.z);
-                        let need = to.distance(r.at);
-                        let speed = c.props.speed.max(0.01);
-                        let can = speed * left;
-                        if need <= can {
-                            r.at = to;
-                            left -= need / speed;
-                            r.legs.remove(0);
-                            // There: what it held on the way let go of.
-                            let me = c.object;
-                            self.holds.retain(|s, a| *a != me || *s == stop);
-                        } else {
-                            r.at += (to - r.at) / need * can;
-                            left = 0.0;
                         }
+                        // On to the end of this leg, or to where it must
+                        // know whether it may go straight on through: there
+                        // it asks for the stop after, and brakes if another
+                        // has it.
+                        let me = c.object;
+                        let mut way = fleet::Way::of(&c, r, &self.holds, &places);
+                        while let Some(next) = way.asks.filter(|_| way.ask_in <= events::EPS) {
+                            if self.holds.contains_key(&next) {
+                                way.asks = None;
+                                break;
+                            }
+                            self.holds.insert(next, me);
+                            way = fleet::Way::of(&c, r, &self.holds, &places);
+                        }
+                        let there = way.leg_in <= left + events::EPS
+                            && way.asks.is_none_or(|_| way.leg_in <= way.ask_in);
+                        let spent = if there {
+                            way.leg_in
+                        } else if way.asks.is_some() {
+                            left.min(way.ask_in)
+                        } else {
+                            left
+                        };
+                        // Driving uses its battery.
+                        if drains {
+                            let e = self.energy.entry(me).or_insert(1.0);
+                            *e = (*e - spent / (c.props.battery * 60.0)).max(0.0);
+                        }
+                        let (far, v) = way.motion.after(spent);
+                        r.v = v;
+                        if !there {
+                            if way.leg > 1e-12 {
+                                r.at += (way.end - r.at) / way.leg * far.min(way.leg);
+                            }
+                            left = (left - spent).max(0.0);
+                            if left <= 0.0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        r.at = way.end;
+                        left = (left - spent).max(0.0);
+                        r.legs.remove(0);
+                        // Straight on through, the next stop its own.
+                        let mut keeps = vec![stop];
+                        keeps.extend(fleet::ahead(r, me, &self.holds, &places).map(|(s, _)| s));
+                        if keeps.len() > 1 {
+                            if let Leg::Turn(to) = r.legs[0] {
+                                r.yaw = to;
+                                r.legs.remove(0);
+                            }
+                        } else {
+                            r.v = 0.0;
+                        }
+                        // There: what it held on the way let go of, and
+                        // those waiting for it looked at again.
+                        let held = self.holds.len();
+                        self.holds.retain(|s, a| *a != me || keeps.contains(s));
+                        freed |= self.holds.len() < held;
                     }
                 }
             }
@@ -4925,7 +5044,7 @@ impl Cell {
                 }
             }
         }
-        (moved, arrived)
+        (moved, arrived || freed)
     }
 
     /// AMR `amr` where its real one says it is (`seen`, metres and radians
@@ -4970,6 +5089,7 @@ impl Cell {
                 yaw: seen.theta,
                 legs: Vec::new(),
                 walked: 0.0,
+                v: 0.0,
             },
         );
         self.changed = true;
@@ -5141,12 +5261,8 @@ impl Cell {
     }
 
     /// Carries the parts on each belt on by `dt` seconds, each up to the
-    /// part ahead of it or the belt's end; takes away those at the end of a
-    /// belt that drains; hands one at the end of a belt linked on to another
-    /// belt over to that one's start, when there is room; and puts a raw
-    /// part on at the start of one that feeds, when its time comes and there
-    /// is room. Returns whether a part moved, and whether one came to an end
-    /// or was put on.
+    /// part ahead of it or the belt's end. Returns whether a part moved, and
+    /// whether one came to an end (see `hand_on` for what becomes of it).
     fn convey(&mut self, doc: &Document, dt: f64) -> (bool, bool) {
         let (mut moved, mut arrived) = (false, false);
         if self.belts_held {
@@ -5155,7 +5271,6 @@ impl Cell {
         let boxes = self.axis_boxes(doc);
         let belts = self.belts(doc);
         for belt in &belts {
-            let gap = 2.0 * RAW.0 + 0.005;
             let end = belt.length / 2.0 - RAW.0;
             // An axis standing up across the belt, where parts ride — a
             // stopper raised — and how far along the belt it begins.
@@ -5213,7 +5328,6 @@ impl Cell {
                 })
                 .filter_map(|p| belt.along_of(p).map(|x| (x, belt_gap(p.look, belt.length))))
                 .fold(end, |l, (x, g)| l.min(x - g));
-            let mut gone = Vec::new();
             for (i, x) in on {
                 let p_gap = belt_gap(self.parts[i].look, belt.length);
                 // Held behind a stop ahead of it.
@@ -5239,20 +5353,49 @@ impl Cell {
                         arrived = true;
                     }
                 }
+                // Taken away at its end (`hand_on`): no wall to those behind.
                 if belt.props.drain > 0.5 && to >= end - 1e-9 {
-                    gone.push(i);
                     continue;
                 }
                 limit = to - p_gap;
             }
-            if !gone.is_empty() {
-                gone.sort_unstable_by(|a, b| b.cmp(a));
-                for i in gone {
-                    let p = self.parts.remove(i);
-                    self.removed.push(p.uid);
-                    self.drained += 1;
-                }
-                self.changed = true;
+            if belt.props.feed > 0.0 {
+                *self.fed.entry(belt.object).or_insert(belt.props.feed) += dt;
+            }
+        }
+        (moved, arrived)
+    }
+
+    /// What is due on the belts now: the parts at the end of one that
+    /// drains taken away; one at the end of a belt linked on to another belt
+    /// handed over to that one's start, when there is room; and a raw part
+    /// put on at the start of one that feeds, when its time has come and
+    /// there is room. Returns whether anything was.
+    fn hand_on(&mut self, doc: &Document) -> bool {
+        let mut happened = false;
+        if self.belts_held {
+            return happened;
+        }
+        let belts = self.belts(doc);
+        for belt in &belts {
+            let gap = 2.0 * RAW.0 + 0.005;
+            let end = belt.length / 2.0 - RAW.0;
+            if belt.props.drain > 0.5 {
+                let before = self.parts.len();
+                let removed = &mut self.removed;
+                self.parts.retain(|p| {
+                    let gone = p.held.is_none()
+                        && matches!(p.flow, None | Some(flow::Place::Belt(_)))
+                        && belt.along_of(p).is_some_and(|x| x >= end - 1e-9);
+                    if gone {
+                        removed.push(p.uid);
+                    }
+                    !gone
+                });
+                let gone = before - self.parts.len();
+                self.drained += gone;
+                happened |= gone > 0;
+                self.changed |= gone > 0;
             }
             // Linked on to another belt (outside a process flow, which
             // hands its own parts on): the part at its end onto the first of
@@ -5277,7 +5420,7 @@ impl Cell {
                             .iter()
                             .filter(|p| p.held.is_none())
                             .filter_map(|p| b.along_of(p))
-                            .any(|x| x < start + need)
+                            .any(|x| x < start + need - events::HAIR)
                     });
                 if let Some(to) = to {
                     let heading = |b: &Belt, x: f64| {
@@ -5290,34 +5433,38 @@ impl Cell {
                     let up = p.translation.z - belt.point(end).z;
                     p.translation = to.point(start) + DVec3::Z * up;
                     p.matrix3 = kreate_math::DMat3::from_rotation_z(yaw) * p.matrix3;
-                    moved = true;
-                    arrived = true;
+                    happened = true;
                 }
             }
             if belt.props.feed > 0.0 {
-                let since = self.fed.entry(belt.object).or_insert(belt.props.feed);
-                *since += dt;
+                let since = *self.fed.entry(belt.object).or_insert(belt.props.feed);
                 let start = -belt.length / 2.0 + RAW.0;
                 let room = !self
                     .parts
                     .iter()
                     .filter(|p| p.held.is_none())
                     .filter_map(|p| belt.along_of(p))
-                    .any(|x| x < start + gap);
-                if *since >= belt.props.feed && room {
-                    *since = 0.0;
+                    .any(|x| x < start + gap - events::HAIR);
+                if since >= belt.props.feed - events::EPS && room {
+                    self.fed.insert(belt.object, 0.0);
                     let at = belt.point(start) + DVec3::Z * RAW.1 / 2.0;
                     self.add_part(at, false);
-                    arrived = true;
+                    happened = true;
                 }
             }
         }
-        (moved, arrived)
+        happened
     }
 
     /// Parts taken away at a belt's end since this was last asked.
     pub fn take_drained(&mut self) -> usize {
         std::mem::take(&mut self.drained)
+    }
+
+    /// How many cycles machine or station `object` has finished.
+    pub fn cycles_done(&self, object: u64) -> u64 {
+        self.machines.get(&object).map_or(0, |m| m.cycles)
+            + self.stations.get(&object).map_or(0, |s| s.made)
     }
 
     /// What each CNC machine is doing, for the timeline: its identity, its
@@ -6235,11 +6382,16 @@ pub fn is_op(op: &str) -> bool {
             | "flow_carrier"
             | "hub_link"
             | "flow_settings"
+            | "fit_times"
     )
 }
 
+pub(crate) mod chance;
+mod events;
+mod figures;
 mod fleet;
 pub(crate) mod flow;
+mod motion;
 #[cfg(test)]
 pub use flow::SEED;
 
@@ -6909,8 +7061,11 @@ mod tests {
         assert!(!cell.signal(&doc, amr, Signal::Arrived));
         let t = run_for(&mut cell, &doc, 0.0, 1.0);
         assert!(!cell.signal(&doc, amr, Signal::Arrived), "on its way");
-        // Straight ahead at 1 m/s, then a quarter turn at 1 rad/s: 3.6 s.
-        run_for(&mut cell, &doc, t, 3.0);
+        // Two metres at half a metre a second each second, up to 1 m/s and
+        // down again, then a quarter turn at 1 rad/s: 5.6 s.
+        let t = run_for(&mut cell, &doc, t, 4.2);
+        assert!(!cell.signal(&doc, amr, Signal::Arrived), "turning");
+        run_for(&mut cell, &doc, t, 0.4);
         assert!(cell.signal(&doc, amr, Signal::Arrived));
         let r = cell.rovers[&amr].clone();
         assert!(

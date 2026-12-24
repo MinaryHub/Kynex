@@ -25,7 +25,9 @@
 //! the network open it too.
 //!
 //! `compare` runs the scenarios saved in the project file for some hours on
-//! the simulation's clock and prints how each did (see `scenario`).
+//! the simulation's clock and prints how each did (see `scenario`); `study`
+//! says how long one takes to settle, which of its settings is worth
+//! changing, or which are best together (see `study`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,6 +44,7 @@ mod cell;
 mod collide;
 mod demos;
 mod edges;
+mod engine;
 mod floor;
 mod import;
 mod library;
@@ -57,6 +60,7 @@ mod run;
 mod scenario;
 mod share;
 pub mod studio;
+mod study;
 mod timeline;
 mod umati;
 mod update;
@@ -68,7 +72,9 @@ kynex view [--port 8090] [--lan] [--open] [--project FILE]
 kynex view ADDRESS|--kreate [--key KEY] [--name NAME] [--port 8090] [--lan] [--open] [--project FILE]
 kynex view --file FILE.kreate [--port 8090] [--lan] [--open] [--project FILE]
 kynex mcp [--url http://127.0.0.1:8090] [--key CODE] [--http ADDR] [--allow-unsafe]
-kynex compare [--project FILE] [--file FILE.kreate] [--hours 1] [--reps 1] [--json]
+kynex compare [--project FILE] [--file FILE.kreate] [--hours 1] [--reps 1 | --precision PERCENT] [--json]
+kynex study warmup|sensitivity|optimize [--project FILE] [--scenario NAME] [--hours 1] [--reps 5] [--json]
+            [--by 10] [--vary NAME:SETTING=FROM..TO/STEP]... [--goal rate|cost|lead] [--least RATE] [--tries 60]
 kynex link [ADDRESS] [--key KEY] [--name NAME] [--json]
 kynex inspect FILE.kreate [--json]
 kynex update [--check]                  (the latest release, installed now)
@@ -82,6 +88,7 @@ pub fn cli() {
         Some("mcp") => mcp::run(args.collect()),
         Some("bench") => bench::run(args.collect()),
         Some("compare") => scenario::run(args.collect()),
+        Some("study") => study::run(args.collect()),
         Some("link") => link(args.collect()),
         Some("inspect") => inspect(args.collect()),
         Some("update") => update::run(args.collect()),

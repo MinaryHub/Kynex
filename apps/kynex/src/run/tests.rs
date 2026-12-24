@@ -3,9 +3,10 @@ use serde_json::json;
 
 use super::*;
 use crate::collide::Collider;
+use crate::engine::Engine;
 use crate::library::Library;
 use crate::program;
-use crate::timeline::{Now, Timeline};
+use crate::timeline::Timeline;
 
 /// The M1 cell from the library: a tending UR10e on a 0.7 m pedestal, a
 /// CNC lathe ahead of it, an infeed table on its left and an outfeed
@@ -225,34 +226,33 @@ impl Cell1 {
     /// The same, recording what the robot and the machine did.
     fn run_timed(&mut self, limit: f64) -> (Runner, f64, Timeline) {
         let program = self.posing.program(self.robot).unwrap().clone();
-        let mut runner = Runner::new(self.robot, program, &self.doc, 0.0).unwrap();
+        let runner = Runner::new(self.robot, program, &self.doc, 0.0).unwrap();
         let start = Instant::now();
         let mut t = 0.0;
         let mut timeline = Timeline::new(0.0);
-        while t < limit && !runner.stopped() {
-            let now = start + Duration::from_secs_f64(t);
-            runner.tick(t, now, &mut self.posing, &mut self.cell, &self.doc);
-            self.cell.tick(&self.doc, t, now);
-            let mut lanes = vec![Now {
-                key: "robot".into(),
-                name: "robot".into(),
-                group: "robot",
-                activity: runner.activity(),
-            }];
-            lanes.extend(
-                self.cell
-                    .activities(&self.doc)
-                    .into_iter()
-                    .map(|(uid, name, a)| Now {
-                        key: uid.to_string(),
-                        name,
-                        group: "machine",
-                        activity: a,
-                    }),
+        let mut runners = vec![runner];
+        let mut carry = crate::carry::Carry::default();
+        loop {
+            let mut engine = Engine {
+                scene: &self.doc,
+                cell: &mut self.cell,
+                posing: &mut self.posing,
+                runners: &mut runners,
+                carry: &mut carry,
+            };
+            engine.step(
+                t,
+                start + Duration::from_secs_f64(t),
+                &|_| false,
+                &mut |_, _, _, _, _| 0,
             );
-            timeline.sample(t, lanes);
-            t += 0.02;
+            timeline.sample(t, engine.activities());
+            if t >= limit || engine.runners[0].stopped() {
+                break;
+            }
+            t = engine.next(t, limit);
         }
+        let runner = runners.remove(0);
         (runner, t, timeline)
     }
 }
@@ -426,7 +426,7 @@ fn the_timeline_shows_the_machine_cutting_and_the_robot_waiting_for_it() {
     let robot = lanes.iter().find(|l| l["group"] == "robot").unwrap();
     // The 10 s cycle, cut once.
     let cut = machine["totals"]["cut"].as_f64().unwrap();
-    assert!((cut - 10.0).abs() < 0.1, "{cut}");
+    assert!((cut - 10.0).abs() < 1e-6, "{cut}");
     assert_eq!(j["parts"], 1);
     // The robot waited out the cycle, and the doors.
     let waited = robot["totals"]["wait"].as_f64().unwrap();
@@ -439,7 +439,7 @@ fn the_timeline_shows_the_machine_cutting_and_the_robot_waiting_for_it() {
         .map(|v| v.as_f64().unwrap())
         .sum();
     assert!((total - 1.0).abs() < 1e-6, "{total}");
-    assert!((j["elapsed"].as_f64().unwrap() - (t - 0.02)).abs() < 1e-6);
+    assert!((j["elapsed"].as_f64().unwrap() - t).abs() < 1e-6);
 }
 
 /// Loads a raw part from the infeed into `machine` and starts it.
@@ -1963,8 +1963,9 @@ fn a_program_loops_while_a_variable_counts_and_branches_on_it() {
     );
     let (runner, t) = c.run(60.0);
     assert!(runner.finished(), "{}", runner.to_json(t));
-    // Three rounds of 1 s, then the 2 s branch: not the 30 s one.
-    assert!(t > 5.0 && t < 10.0, "{t}");
+    // Three rounds of 1 s, then the 2 s branch: not the 30 s one. It stands
+    // where it was taught, so the move takes no time.
+    assert!((t - 5.0).abs() < 1e-6, "{t}");
 
     // Saved and read back, the same steps.
     let program = c.posing.program(c.robot).unwrap().clone();

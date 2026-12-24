@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 
 use kreate_scene::{Changes, Document};
 use kynex_link::{KreateLink, LinkConfig, LinkEvent};
@@ -14,12 +15,14 @@ use serde_json::Value;
 
 use crate::cell::{self, Cell};
 use crate::collide::{self, Collider};
+use crate::engine::Engine;
 use crate::library::{self, Library};
 use crate::pose::{Posing, Project};
 use crate::run::{Clock, Runner};
 use crate::scenario;
 use crate::share::Share;
-use crate::timeline::{Now, Timeline};
+use crate::study;
+use crate::timeline::Timeline;
 use crate::update::Updater;
 
 const PORT: u16 = 8090;
@@ -31,6 +34,11 @@ const MOST_SPEED: f64 = 300.0;
 /// The least time between two updates the viewers are sent while a run
 /// goes on by itself (`offline`): some 30 a second.
 const UPDATE_EVERY: Duration = Duration::from_millis(33);
+
+/// How long the simulation is worked out for at once, real time, before the
+/// page is answered and shown it: at a speed past what this computer
+/// manages, the clock runs as fast as it does, no faster.
+const MOST_WORK: Duration = Duration::from_millis(50);
 
 /// How many models may be read at once (`Stage::import`).
 const MOST_IMPORTS: usize = 2;
@@ -318,8 +326,17 @@ type Importing = (
     bool,
 );
 
-/// A sweep running: what it varies, and its results to come.
-type Sweeping = (Value, Receiver<Result<Vec<Value>, String>>);
+/// What a comparison of the scenarios saved is told by, among the studies.
+const COMPARE: &str = "compare";
+
+/// A sweep or another study running (see `study`): what it is of, its result
+/// to come, and how far it is.
+struct Studying {
+    what: Value,
+    found: Receiver<Result<Value, String>>,
+    progress: Arc<study::Progress>,
+    told: usize,
+}
 
 /// What KYNEX adds to the session's scene: placed equipment, robots posed
 /// and their programs, the cell's roles and its parts, and the collision
@@ -342,7 +359,8 @@ struct Stage {
     /// What the robot and the machines did since the run started, and when
     /// the viewers were last told.
     timeline: Option<Timeline>,
-    timeline_told: Option<Instant>,
+    /// When the timeline last went out, and whether with its run ended.
+    timeline_told: Option<(Instant, bool)>,
     timeline_empty_told: bool,
     /// Replies queued during `answer()` / `imported()` to be sent immediately
     /// after `server.update` and `stage.tell` publish fresh state snapshots.
@@ -368,11 +386,14 @@ struct Stage {
     compared: Vec<Value>,
     scenarios_changed: bool,
     /// A comparison running away from the loop: its results, when done.
-    comparing: Option<Receiver<Vec<Value>>>,
-    /// A sweep running there (what it varies, its results to come), and
-    /// the last one done.
-    sweeping: Option<Sweeping>,
+    /// A sweep or another study running there; and the last sweep done, and
+    /// the last study.
+    studying: Option<Studying>,
+    /// How many have been begun: who began one tells its result by it from
+    /// the last one's.
+    studies: u64,
     swept: Value,
+    studied: Value,
     /// The PLC the cell's machines are wired to, and whether where it is
     /// changed since last saved.
     plc: crate::plc::Plc,
@@ -429,6 +450,10 @@ const ONE_EDIT: Duration = Duration::from_millis(1500);
 
 /// How often the timeline goes to the viewers while it grows.
 const TIMELINE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many spans it takes to go half as often, and how seldom it may be.
+const TIMELINE_LONG: f64 = 4000.0;
+const TIMELINE_SELDOM: std::time::Duration = std::time::Duration::from_secs(4);
 /// How often the cell is told while only the clock moves it on: a big
 /// flow's state is long to write.
 const CELL_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -494,8 +519,9 @@ impl Stage {
             scenarios: saved.scenarios,
             compared: Vec::new(),
             scenarios_changed: false,
-            comparing: None,
-            sweeping: None,
+            studying: None,
+            studies: 0,
+            studied: Value::Null,
             swept: Value::Null,
             // Where the PLC is, from the file; never linked to it until
             // someone at this computer says so: a project from elsewhere
@@ -843,18 +869,19 @@ impl Stage {
         }
         // Models read meanwhile, placed.
         touched |= self.imported(doc);
-        // The clock: the program running moves on, the machines run.
-        // Substep runners, cell, and robot-carrier dispatch together (<= 0.2 s)
-        // so high-speedup live runs stay consistent with headless scenarios.
+        // The clock: the program running moves on, the machines run, the
+        // robots carry — from one thing due to the next (see `engine`), the
+        // timeline kept at each: the same run fast as slow, and as a
+        // scenario of it comes out.
         let now = Instant::now();
         let prev_time = self.clock.time;
         let time = self.clock.advance(now, kept);
         self.cell.set_investment(self.library.investment());
-        let substeps = (((time - prev_time).max(0.0)) / 0.2).ceil().max(1.0) as usize;
         {
             let base = self.base.take();
             let scene = base.as_ref().unwrap_or(doc);
             let followers = &self.followers;
+            let busy = |root: u64| followers.contains_key(&root);
             // The flow is simulated for its efficiency: a robot's way is not
             // checked for collisions — the first way it reaches is taken.
             let mut check = |_: &Document,
@@ -862,38 +889,52 @@ impl Stage {
                              _: &crate::program::Program,
                              _: &std::collections::HashSet<u64>,
                              _: &[kreate_math::DVec3]| 0;
-            for k in 1..=substeps {
-                let t = if k == substeps {
-                    time
-                } else {
-                    prev_time + (time - prev_time) * k as f64 / substeps as f64
-                };
-                for runner in &mut self.runners {
-                    if runner.tick(t, now, &mut self.posing, &mut self.cell, scene) {
-                        touched = true;
-                        // The robot the program moves, drawn where it now is.
-                        crate::pose::mark(scene, runner.root, &mut self.placed);
-                    }
+            let mut engine = Engine {
+                scene,
+                cell: &mut self.cell,
+                posing: &mut self.posing,
+                runners: &mut self.runners,
+                carry: &mut self.carrying,
+            };
+            // A program just started begins at the moment it was.
+            let mut t = if engine.begins() {
+                prev_time
+            } else {
+                engine.next(prev_time, time)
+            };
+            loop {
+                let moved = engine.step(t, now, &busy, &mut check);
+                touched |= moved.touched;
+                // The robots their programs move, drawn where they now are.
+                for root in moved.robots {
+                    crate::pose::mark(scene, root, &mut self.placed);
                 }
-                touched |= self.cell.tick(scene, t, now);
                 // A process flow's warm-up over: its record begins again from here.
-                if self.cell.take_warmed() {
+                if engine.cell.take_warmed() {
                     self.timeline = Some(Timeline::new(t));
                     self.timeline_told = None;
                     touched = true;
                 }
-                touched |= self.carrying.step(
-                    scene,
-                    t,
-                    &mut self.cell,
-                    &self.posing,
-                    &mut self.runners,
-                    &|root| followers.contains_key(&root),
-                    &mut check,
-                );
+                if let Some(timeline) = self.timeline.as_mut().filter(|line| {
+                    !line.ended() && (!engine.runners.is_empty() || engine.cell.flow_running())
+                }) {
+                    timeline.sample(t, engine.activities());
+                }
+                if t >= time {
+                    break;
+                }
+                // Asked to run faster than this computer works it out: as
+                // far as it got, the clock no further, so that the page
+                // still answers — and the run is the same, only slower.
+                if now.elapsed() >= MOST_WORK {
+                    self.clock.held_to(t);
+                    break;
+                }
+                t = engine.next(t, time);
             }
             self.base = base;
         }
+        let time = self.clock.time;
         let scene = self.base.as_ref().unwrap_or(doc);
         // Machines following real ones: their agents asked, their states
         // taken.
@@ -988,37 +1029,44 @@ impl Stage {
             self.cell.swap_pallets(scene, &runner.counted_pallets());
             touched |= self.cell.take_changed();
         }
-        // A sweep done.
-        if let Some((what, results)) = &self.sweeping {
-            match results.try_recv() {
+        // A sweep or another study done, or further on.
+        if let Some(now) = &mut self.studying {
+            use std::sync::atomic::Ordering::Relaxed;
+            match now.found.try_recv() {
+                Ok(found) if now.what["study"] == COMPARE => {
+                    // Stopped, the last comparison stays.
+                    if let Ok(Value::Array(compared)) = found {
+                        self.compared = compared;
+                    }
+                    self.studying = None;
+                    touched = true;
+                }
                 Ok(found) => {
-                    let mut what = what.clone();
+                    let mut what = now.what.clone();
                     match found {
-                        Ok(runs) => what["results"] = Value::Array(runs),
+                        Ok(v) => what["results"] = v,
                         Err(e) => what["error"] = Value::String(e),
                     }
-                    self.swept = what;
-                    self.sweeping = None;
+                    if what["study"].is_null() {
+                        self.swept = what;
+                    } else {
+                        self.studied = what;
+                    }
+                    self.studying = None;
                     touched = true;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let done = now.progress.done.load(Relaxed);
+                    let of = now.progress.of.load(Relaxed).max(1);
+                    // Told by the hundredth, not by the run.
+                    let at = done * 100 / of;
+                    if at != now.told {
+                        now.told = at;
+                        touched = true;
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.sweeping = None;
-                    touched = true;
-                }
-            }
-        }
-        // A comparison done.
-        if let Some(results) = &self.comparing {
-            match results.try_recv() {
-                Ok(compared) => {
-                    self.compared = compared;
-                    self.comparing = None;
-                    touched = true;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.comparing = None;
+                    self.studying = None;
                     touched = true;
                 }
             }
@@ -1032,24 +1080,7 @@ impl Stage {
         {
             // The tick the last run stops on is recorded too: an alarm shows.
             if !timeline.ended() {
-                let mut lanes: Vec<Now> = self
-                    .runners
-                    .iter()
-                    .map(|runner| Now {
-                        key: runner.root.to_string(),
-                        name: crate::collide::label(scene, runner.root),
-                        group: "robot",
-                        activity: runner.activity(),
-                    })
-                    .collect();
-                lanes.extend(self.cell.activities(scene).into_iter().map(
-                    |(uid, name, activity)| Now {
-                        key: uid.to_string(),
-                        name,
-                        group: "machine",
-                        activity,
-                    },
-                ));
+                let lanes = crate::engine::activities(scene, &self.runners, &self.cell);
                 timeline.sample(time, lanes);
                 if self.runners.iter().all(|r| r.stopped()) && !flowing {
                     timeline.end();
@@ -1110,8 +1141,7 @@ impl Stage {
             || !self.mirrors.is_empty()
             || !self.followers.is_empty()
             || !self.feeds.is_empty()
-            || self.comparing.is_some()
-            || self.sweeping.is_some()
+            || self.studying.is_some()
             || !self.importing.is_empty()
     }
 
@@ -1452,9 +1482,21 @@ impl Stage {
                 self.compared.clear();
                 self.scenarios_changed = true;
             }),
-            "run" | "sweep" if self.comparing.is_some() || self.sweeping.is_some() => {
+            "run" | "sweep" | "study" if self.studying.is_some() => {
                 Err("비교를 이미 실행하고 있습니다".into())
             }
+            // No more of the study running: what it is at is finished.
+            "stop" => {
+                if let Some(s) = &self.studying {
+                    s.progress
+                        .stop
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            // How long the cell as it stands takes to settle, which of its
+            // settings is worth changing, or which are best together.
+            "study" => self.study(doc, &req),
             // One setting of one component, tried at each of some values,
             // on the cell as it stands.
             "sweep" => (|| {
@@ -1475,13 +1517,7 @@ impl Stage {
                     .unwrap_or(3600.0)
                     .clamp(60.0, 86400.0);
                 let reps = req["reps"].as_u64().unwrap_or(1).clamp(1, 50) as usize;
-                let scene = self.base.as_ref().unwrap_or(doc);
-                let base = scenario::snapshot(
-                    "",
-                    self.posing.saved_programs(scene),
-                    self.cell.to_saved(),
-                    self.library.to_saved(),
-                );
+                let base = self.as_it_stands(doc);
                 let name = base["cell"]
                     .as_array()
                     .and_then(|c| c.iter().find(|r| r["object"] == object.as_str()))
@@ -1494,14 +1530,11 @@ impl Stage {
                     "scale": req["scale"].as_f64().unwrap_or(1.0),
                     "values": values,
                 });
-                let (send, results) = std::sync::mpsc::channel();
                 let session = doc.clone();
-                std::thread::spawn(move || {
-                    let _ = send.send(scenario::sweep(
-                        &session, &base, &object, &prop, &values, seconds, reps,
-                    ));
+                self.begin_study(what, move |p| {
+                    scenario::sweep(&session, &base, (&object, &prop), &values, seconds, reps, p)
+                        .map(Value::Array)
                 });
-                self.sweeping = Some((what, results));
                 Ok(())
             })(),
             "run" => {
@@ -1509,27 +1542,23 @@ impl Stage {
                     .as_f64()
                     .unwrap_or(3600.0)
                     .clamp(60.0, 86400.0);
-                // Away from the loop: an hour of a few cells takes seconds.
                 // Each as often as asked, its own random numbers each time.
                 let reps = req["reps"].as_u64().unwrap_or(1).clamp(1, 50) as usize;
-                let (send, results) = std::sync::mpsc::channel();
+                // Or as often as it takes to be sure to within so much.
+                let precision = req["precision"].as_f64().unwrap_or(0.0).clamp(0.0, 0.5);
                 let (session, scenarios, assets) = (
                     doc.clone(),
                     self.scenarios.clone(),
                     self.library.all_assets_saved(),
                 );
-                std::thread::spawn(move || {
-                    use rayon::prelude::*;
-                    let compared = scenarios
-                        .par_iter()
-                        .map(|s| {
-                            let full = scenario::with_assets(s, &assets);
-                            scenario::replicate(&session, &full, seconds, reps)
-                        })
+                self.begin_study(serde_json::json!({ "study": COMPARE }), move |p| {
+                    let whole: Vec<Value> = scenarios
+                        .iter()
+                        .map(|s| scenario::with_assets(s, &assets))
                         .collect();
-                    let _ = send.send(compared);
+                    scenario::compare(&session, &whole, seconds, reps, precision, p)
+                        .map(Value::Array)
                 });
-                self.comparing = Some(results);
                 Ok(())
             }
             other => Err(format!("unknown action {other:?}")),
@@ -1539,6 +1568,86 @@ impl Stage {
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
         }
         .to_string()
+    }
+
+    /// Runs a study away from the loop: `work`, told how far it is by the
+    /// progress it is given. Its result comes with `what`, what it is of.
+    fn begin_study(
+        &mut self,
+        what: Value,
+        work: impl FnOnce(&study::Progress) -> Result<Value, String> + Send + 'static,
+    ) {
+        let (send, found) = std::sync::mpsc::channel();
+        let progress = Arc::new(study::Progress::default());
+        let theirs = progress.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(work(&theirs));
+        });
+        self.studies += 1;
+        self.studying = Some(Studying {
+            what,
+            found,
+            progress,
+            told: 0,
+        });
+    }
+
+    /// The cell as it stands, as a scenario to run.
+    fn as_it_stands(&mut self, doc: &Document) -> Value {
+        let scene = self.base.as_ref().unwrap_or(doc);
+        scenario::snapshot(
+            "",
+            self.posing.saved_programs(scene),
+            self.cell.to_saved(),
+            self.library.to_saved(),
+        )
+    }
+
+    /// Begins the study `req` asks for on the cell as it stands: `warmup`,
+    /// `sensitivity` or `optimise` (see `study`).
+    fn study(&mut self, doc: &Document, req: &Value) -> Result<(), String> {
+        let seconds = req["seconds"]
+            .as_f64()
+            .unwrap_or(3600.0)
+            .clamp(60.0, 864_000.0);
+        let reps = req["reps"].as_u64().unwrap_or(5).clamp(1, 50) as usize;
+        let (session, base) = (doc.clone(), self.as_it_stands(doc));
+        let kind = req["study"].as_str().unwrap_or_default().to_string();
+        let what = serde_json::json!({ "study": kind });
+        match kind.as_str() {
+            "warmup" => self.begin_study(what, move |p| {
+                study::warmup(&session, &base, seconds, reps, p)
+            }),
+            "sensitivity" => {
+                let by = req["by"].as_f64().unwrap_or(0.1).clamp(0.01, 0.9);
+                self.begin_study(what, move |p| {
+                    study::sensitivity(&session, &base, seconds, reps, by, p)
+                });
+            }
+            "optimise" => {
+                let vary = req["vary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(study::Vary::of)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if vary.is_empty() || vary.len() > study::MOST_VARIED {
+                    return Err(format!("변수는 1–{}개입니다", study::MOST_VARIED));
+                }
+                let how = study::Search {
+                    goal: study::Goal::of(req["goal"].as_str().unwrap_or("rate"))?,
+                    least_rate: req["least_rate"].as_f64().unwrap_or(0.0).max(0.0),
+                    tries: req["tries"].as_u64().unwrap_or(60).clamp(2, 1000) as usize,
+                    seconds,
+                    reps,
+                };
+                self.begin_study(what, move |p| {
+                    study::optimise(&session, &base, &vary, how, p)
+                });
+            }
+            other => return Err(format!("모르는 분석입니다: {other}")),
+        }
+        Ok(())
     }
 
     /// The `scenarios` event: those saved, and the last comparison.
@@ -1561,9 +1670,19 @@ impl Stage {
                 "equipment": count(s, "library", ""),
             })).collect::<Vec<_>>(),
             "compared": self.compared,
-            "comparing": self.comparing.is_some(),
-            "sweeping": self.sweeping.is_some(),
+            "comparing": self.studying.as_ref().is_some_and(|s| s.what["study"] == COMPARE),
+            "sweeping": self.studying.as_ref().is_some_and(|s| s.what["study"].is_null()),
             "swept": self.swept,
+            // Which study runs, and how far it is, in hundredths; and the
+            // last one's result.
+            "studying": self
+                .studying
+                .as_ref()
+                .map(|s| s.what["study"].clone())
+                .filter(|s| *s != COMPARE),
+            "progress": self.studying.as_ref().map(|s| s.told),
+            "studied": self.studied,
+            "begun": self.studies,
         })
         .to_string()
     }
@@ -1588,13 +1707,23 @@ impl Stage {
         if let Some(timeline) = self.timeline.as_ref() {
             self.timeline_empty_told = false;
             let ended = timeline.ended();
-            let due = ended
-                || self
-                    .timeline_told
-                    .is_none_or(|t| t.elapsed() >= TIMELINE_EVERY);
+            // A long one is a megabyte: the longer, the less often.
+            let every = TIMELINE_EVERY
+                .mul_f64(1.0 + timeline.spans() as f64 / TIMELINE_LONG)
+                .min(TIMELINE_SELDOM);
+            let due =
+                self.timeline_told.is_none_or(
+                    |(at, told)| {
+                        if ended {
+                            !told
+                        } else {
+                            at.elapsed() >= every
+                        }
+                    },
+                );
             if due {
                 server.state("timeline", &timeline.to_json().to_string());
-                self.timeline_told = Some(Instant::now());
+                self.timeline_told = Some((Instant::now(), ended));
             }
         } else if !self.timeline_empty_told || replaced {
             server.state("timeline", "null");
@@ -2356,6 +2485,7 @@ fn undoable(op: &str) -> bool {
             | "urscript"
             | "reach"
             | "link_reach"
+            | "fit_times"
             | "program"
             | "routine_select"
             | "steps_copy"
@@ -2805,6 +2935,95 @@ mod tests {
         ask(&mut stage, &doc, json!({"op": "pause"}), true);
         ask(&mut stage, &doc, json!({"op": "reset_run"}), true);
         assert!(!stage.clock.paused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A study asked for from the page: said to be going, then what it found,
+    /// for the page to show; one at a time, and stopped when asked.
+    #[test]
+    fn a_study_runs_away_from_the_loop_and_tells_what_it_found() {
+        let dir = std::env::temp_dir().join(format!("kynex-study-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("line.json");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/demos/samples/01-line-on-plan.json"
+            ),
+            &file,
+        )
+        .unwrap();
+        let doc = Document::new();
+        let mut stage = Stage::open(Some(file)).unwrap();
+        stage.replaced(&doc);
+        let told =
+            |stage: &Stage| -> Value { serde_json::from_str(&stage.scenarios_json()).unwrap() };
+        let wait = |stage: &mut Stage| {
+            for _ in 0..600 {
+                std::thread::sleep(Duration::from_millis(20));
+                ask(stage, &doc, json!({"op": "speed", "speed": 1}), true);
+                let v = told(stage);
+                if v["studying"].is_null() {
+                    return v;
+                }
+            }
+            panic!("the study never ended");
+        };
+        let study = json!({"op": "scenario", "action": "study", "study": "sensitivity", "seconds": 600, "reps": 2});
+        assert_eq!(ask(&mut stage, &doc, study.clone(), true)["ok"], true);
+        assert_eq!(told(&stage)["studying"], "sensitivity");
+        assert_eq!(told(&stage)["sweeping"], false);
+        let second = ask(&mut stage, &doc, study, true);
+        assert_eq!(second["ok"], false, "one at a time");
+        let v = wait(&mut stage);
+        assert_eq!(v["studied"]["study"], "sensitivity");
+        let rows = v["studied"]["results"]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{v}");
+        // Stopped: said so, nothing found.
+        let long = json!({"op": "scenario", "action": "study", "study": "warmup", "seconds": 86400, "reps": 50});
+        assert_eq!(ask(&mut stage, &doc, long, true)["ok"], true);
+        let stop = json!({"op": "scenario", "action": "stop"});
+        assert_eq!(ask(&mut stage, &doc, stop, true)["ok"], true);
+        let v = wait(&mut stage);
+        assert!(
+            v["studied"]["error"].as_str().unwrap().contains("멈췄"),
+            "{v}"
+        );
+        // The scenarios saved, compared the same way: stopped, the last
+        // comparison stays.
+        let save = json!({"op": "scenario", "action": "save", "name": "하나"});
+        assert_eq!(ask(&mut stage, &doc, save, true)["ok"], true);
+        let run = |seconds: u32| json!({"op": "scenario", "action": "run", "seconds": seconds, "reps": 2});
+        assert_eq!(ask(&mut stage, &doc, run(600), true)["ok"], true);
+        assert_eq!(told(&stage)["comparing"], true);
+        assert_eq!(told(&stage)["studying"], Value::Null);
+        let done = |stage: &mut Stage| {
+            for _ in 0..600 {
+                std::thread::sleep(Duration::from_millis(20));
+                ask(stage, &doc, json!({"op": "speed", "speed": 1}), true);
+                if told(stage)["comparing"] == false {
+                    return told(stage)["compared"].clone();
+                }
+            }
+            panic!("the comparison never ended");
+        };
+        let compared = done(&mut stage);
+        let last = compared.as_array().unwrap().last().unwrap();
+        assert_eq!(last["name"], "하나");
+        assert_eq!(last["reps"], 2);
+        let long = json!({"op": "scenario", "action": "run", "seconds": 86400, "reps": 50});
+        assert_eq!(ask(&mut stage, &doc, long, true)["ok"], true);
+        let stop = json!({"op": "scenario", "action": "stop"});
+        assert_eq!(ask(&mut stage, &doc, stop, true)["ok"], true);
+        assert_eq!(done(&mut stage), compared);
+        // What it cannot do: refused at once.
+        for bad in [
+            json!({"op": "scenario", "action": "study", "study": "nonsense"}),
+            json!({"op": "scenario", "action": "study", "study": "optimise", "vary": []}),
+        ] {
+            assert_eq!(ask(&mut stage, &doc, bad, true)["ok"], false);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

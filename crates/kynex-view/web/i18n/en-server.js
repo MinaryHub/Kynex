@@ -892,6 +892,15 @@ export default {
   'S7: 다른 요청의 응답입니다': 'S7: response belongs to a different request',
   '팔레트 다음 칸 명령의 대상 팔레트가 유효하지 않습니다': 'Invalid target pallet in pallet-next step',
   'RAPID: 외부축과 포지셔너 합계는 최대 6개까지입니다': 'RAPID: total external axes and positioners cannot exceed 6',
+  // ---- studies and measured times
+  '실측 시간(times)이 없습니다': 'No measured times given',
+  '바꿔 볼 설정이 있는 장비가 없습니다': 'No equipment has a setting to try',
+  '변수의 범위는 시작 ≤ 끝, 간격은 0보다 커야 합니다': "A variable's range needs start ≤ end and a step above 0",
+  '분석을 멈췄습니다': 'Analysis stopped',
+  '같은 설정을 두 번 넣었습니다': 'The same setting is there twice',
+  '실측 시간은 0 이상의 숫자여야 합니다': 'Measured times must be numbers, 0 or more',
+  '실측 시간이 모두 0입니다': 'All measured times are 0',
+  '워밍업을 볼 공정 흐름이 없거나 실행이 너무 짧습니다': 'No process flow to find a warm-up for, or the run is too short',
 };
 
 // A number as KYNEX writes it.
@@ -901,6 +910,15 @@ const SIG = '(문 열림|문 닫힘|척 물림|척 풀림|가공 대기|가공 �
 
 // With names and numbers: [regex for the Korean, English with $1…].
 export const patterns = [
+  // Studies and measured times
+  ['모르는 분석입니다: (.+)', 'Unknown analysis: $1'],
+  ['모르는 목표입니다: (.+)', 'Unknown goal: $1'],
+  ['변수는 1–(\\d+)개입니다', 'Variables: 1–$1'],
+  ['변수 하나의 값은 (\\d+)개까지입니다', 'Up to $1 values for one variable'],
+  ['변수에 (.+?)이\\(가\\) 없습니다', 'A variable lacks $1'],
+  ['변수의 (.+?)은\\(는\\) 숫자여야 합니다', "A variable's $1 must be a number"],
+  ['실측 시간이 (\\d+)개 이상 필요합니다', 'At least $1 measured times are needed'],
+  ['실측 시간은 (\\d+)개까지입니다', 'Up to $1 measured times'],
   // Cell
   ['이 부품은 이미 장비 "(.+?)"의 일부입니다\\. 장비 전체를 고르세요', 'This part already belongs to equipment "$1". Select the whole equipment'],
   ['AMR 정지 위치 하나에는 길을 (\\d+)곳까지만 낼 수 있습니다 \\((.*)\\)', 'An AMR stop can have lanes to $1 other stops at most ($2)'],

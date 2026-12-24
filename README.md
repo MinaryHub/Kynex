@@ -58,7 +58,7 @@ Linux x64 and macOS arm64 a tar.gz. A push CI fails is not released.
 hour and holds it to what it made, and how busy its machines were, when
 last measured (`KPIS` in `apps/kynex/src/demos.rs`): one that makes less
 than 85% of that, or stops with an alarm, fails CI. Run it with
-`cargo test -p kynex --lib demo_kpis -- --ignored` (about a minute); a
+`cargo test -p kynex --lib demo_kpis -- --ignored` (a few seconds); a
 change meant to move the figures puts what it prints in place of the
 table.
 
@@ -442,7 +442,9 @@ while the program ran, as a Gantt chart (`apps/kynex/src/timeline.rs`):
 - Beside each lane is its share of the run: a machine's utilization (the
   time it cut), the robot's working and waiting time.
 - At the top: the time run, the parts finished and the parts an hour.
-  Run with 순환 재생 for the rate of a steady cycle.
+  Run with 순환 재생 for the rate of a steady cycle. With a process flow
+  run, they are what came out of the flow.
+- Spans too thin to see are drawn as one, of what filled most of it.
 - A new run starts a new timeline. The panel keeps the last one.
 
 **통계** (the panel's second tab) shows the last run's statistics
@@ -461,7 +463,26 @@ while the program ran, as a Gantt chart (`apps/kynex/src/timeline.rs`):
   save as a PDF.
 - The scenario comparison has a **CSV** button too.
 - With a process flow run, the figures are the flow's: parts out, an
-  hour, in process (WIP) and lead time (mean, least, most).
+  hour, in process (WIP: now, its mean over the run and its most) and
+  lead time (mean, least, most). They are summed over the time as it goes
+  by (`apps/kynex/src/cell/figures.rs`), not sampled, so mean WIP is parts
+  an hour times lead time, as Little's law has it. Also:
+  - **리드타임 분포**: a histogram, with the time half (P50), nine in ten
+    (P90) and nineteen in twenty (P95) of the parts were through in. The
+    few that took far longer than the rest are one bar at its end.
+  - **부품 하나의 시간**: of a part's time in the flow, how much it was
+    worked on, on its way, and waiting.
+  - **대기 재공**: how many parts stood at each source, station, buffer
+    and belt (mean, most), how many of them were done and only waiting for
+    an AMR, a person, a robot or room ahead (**운반 대기**: many, and there
+    is too little transport), and the share of the time it was full, when
+    it holds back what feeds it.
+  - **전력**: with **소비 전력** (at work) and **대기 전력** (on, not at
+    work) in kW set on stations, machines, conveyors and AMRs: the energy
+    drawn, all told and for each part, its cost, its CO₂, and what drew
+    most. **전기** (won a kWh, 180 unless set) and **CO₂** (kg a kWh, 0.42
+    unless set) are in the tab's bar. What the power costs counts in the
+    cost of a part.
 - **병목**: the robot, machine, station, AMR or operator at work the
   greatest share of the time. Work is moving, gripping, machining,
   driving, walking or working. The table **작업·막힘·대기** lists each
@@ -486,7 +507,8 @@ many parts an hour with one CNC machine, and with two?"
    bottleneck: what was at work the most. A program that stops on an
    alarm shows why. A scenario with a process flow runs the flow
    alongside the programs, or alone if it has none. `kynex compare`
-   prints the same table. **CSV** downloads it.
+   prints the same table. **CSV** downloads it. A bar shows how far it is,
+   and **■ 중지** stops it.
 4. **불러오기** puts a scenario's equipment, roles and programs back, to
    change it further.
 
@@ -499,11 +521,41 @@ While comparing:
 - The first cycle, before a part is done, is in the figures, so a longer
   run gives a rate closer to steady.
 
-The same comparison runs from the command line, without the viewer:
+Runs of two scenarios with one seed have the same luck: every station's
+times, breakdowns, repairs and scrap come from random numbers of its own
+(`apps/kynex/src/cell/chance.rs`), so changing one leaves the others' as
+they were. **첫 시나리오 대비** compares the runs one by one for that
+reason: how many more or fewer an hour than the first scenario, with its
+95 % interval, and **차이 불분명** where that could be chance.
+
+**분석**, under the comparison, studies the cell as it stands by running it
+many times (`apps/kynex/src/study.rs`), for the hours and repeats chosen
+above:
+
+- **워밍업 찾기**: how long the line takes to fill and run steadily, from
+  its WIP and its rate over time (by MSER, the usual rule for it), with a
+  button that sets it, and how long a run should be.
+- **개선 효과 순위**: each setting that could be better — a station's
+  cycle, breakdowns and repairs, queues, buffers, speeds — made 10 %
+  better, one at a time, and ranked by the parts an hour it brings. It
+  says what is worth spending on, and what is not.
+- **최적 조합 찾기**: several settings together, each over a range, for
+  the most parts an hour, the least cost for each or the shortest lead
+  time, with a least rate to keep if one is given. All combinations are
+  run if there are no more than **최대 시도**; else some spread over all of
+  them, then those round the best. Those no worse than the best beyond
+  chance are marked. **적용** puts a combination into the cell.
+
+The same comparison and studies run from the command line, without the
+viewer:
 
 ```
 cargo run -p kynex -- compare --project kynex-project.json --hours 8
 cargo run -p kynex -- compare --file cell.kreate --json   # the session's scene from a file
+cargo run -p kynex -- compare --project line.json --precision 2   # until sure to within 2 %
+cargo run -p kynex -- study warmup --project line.json --hours 8
+cargo run -p kynex -- study sensitivity --project line.json
+cargo run -p kynex -- study optimize --project line.json --vary "공정 스테이션 1:cycle=10..30/5"
 ```
 
 Programs, and the cell's roles (below), are saved to the project file:
@@ -610,6 +662,8 @@ that are the page's own requests to KYNEX:
 - set a flow component's role and props, link components;
 - start, pause, resume, stop or reset the run, set its speed, and wait
   while it runs;
+- save and compare scenarios, run the studies (warm-up, what is worth
+  improving, the best settings), and fit measured times;
 - send any other request (`kynex_request`).
 
 What it changes can be undone as any change can. Each tool call shows in
@@ -627,10 +681,10 @@ Claude Code, etc.) can drive a running KYNEX instance over stdio JSON-RPC 2.0
 (`kynex mcp --url http://127.0.0.1:8090`) or Streamable HTTP
 (`kynex mcp --http 127.0.0.1:8091 --url http://127.0.0.1:8090`). It exposes
 7 live resources (`kynex://health`, `kynex://state/{cell,library,timeline,contacts,programs,scenarios}`)
-and 16 tools (`kynex_health`, `get_state`, `list_templates`, `place_equipment`,
+and 18 tools (`kynex_health`, `get_state`, `list_templates`, `place_equipment`,
 `move_equipment`, `set_equipment_params`, `remove_equipment`, `set_flow_role`,
 `link_flow`, `set_rework_route`, `run_flow`, `set_speed`, `get_contacts`,
-`get_timeline`, `compare_scenarios`, `kynex_op`). Sensitive ops (PLC linking,
+`get_timeline`, `compare_scenarios`, `run_study`, `fit_times`, `kynex_op`). Sensitive ops (PLC linking,
 AI keys, LAN share, project switching) are blocked by default unless
 `--allow-unsafe` is passed.
 
@@ -1127,7 +1181,10 @@ not change the session's scene.
   sensor at the end. A scenario comparison counts the parts taken away at
   a conveyor's end as delivered.
 - **AMRs drive** to stops: they turn to face the stop, drive there
-  straight (1 m/s), and turn as the stop faces (1 rad/s). In the
+  straight (1 m/s), and turn as the stop faces (1 rad/s). They pull away
+  and brake at their **가감속** (500 mm/s² for one newly placed; 0, as in a
+  project from before it, is at full speed at once), slowing for what each
+  leg ends at. In the
   inspector of an AMR, a button for each stop sends it there. In a
   program, **AMR 주행** sends it, and a wait for **AMR 도착** holds the
   robot until it is there. A part let go over an AMR's top plate stands on
@@ -1168,6 +1225,11 @@ not change the session's scene.
     속도. A station holds what it made until there is room ahead, and
     starts nothing meanwhile (blocked). Blue arrows in the scene show the
     routing.
+  - The clock stops at each moment something happens — a cycle done, a
+    part arrived, a breakdown, a rest over — and what follows from it
+    follows at that moment (`cell/events.rs`, `engine.rs`). So a run gives
+    the same figures at any speed and at any frame rate, in the view and
+    in a comparison.
   - The run badge runs the flow on the simulation clock. The timeline
     panel's 공정 흐름 bar shows parts out, parts an hour, parts in process and lead time (mean,
     least, most). Each station gets a lane in the timeline: working,
@@ -1175,11 +1237,17 @@ not change the session's scene.
 - **Variation, breakdowns and scrap** in a process flow, so that results
   carry the spread a real floor has:
   - **시간 분포** for a source's 공급 간격 and a station's 처리 시간:
-    고정, 균등 ±폭, 삼각 ±폭, 정규 σ, or 지수 (about the mean alone). The
-    random numbers come from a seed, so one seed gives one run, the same
-    each time.
+    고정, 균등 ±폭, 삼각 ±폭, 정규 σ, 지수 (about the mean alone), or
+    로그정규, 감마 or 와이블 with their σ. The random numbers come from a
+    seed, so one seed gives one run, the same each time.
+  - **실측 시간으로 분포 맞추기**: times measured on the floor, pasted in
+    seconds, and which distribution they fit best, each said to fit or
+    not (Kolmogorov–Smirnov, at 5 %). **적용** sets it.
   - A station's **고장 간격 평균** (MTBF, time at work between
-    breakdowns) and **수리 시간 평균** (MTTR), both exponential. Broken
+    breakdowns) and **수리 시간 평균** (MTTR), both exponential unless
+    told otherwise: **고장 형상** is the Weibull's shape (over 1, it fails
+    as it wears; under, when new), and **수리 변동** how much repairs vary
+    (their deviation, in % of the mean). Broken
     down, it pauses its cycle. It shows 고장 · 수리 중 and a red 고장
     span in the timeline.
   - **불량률**: that share of what a station makes is scrapped. It is
@@ -1188,9 +1256,11 @@ not change the session's scene.
     performance (its mean cycle for each part made, over the time it
     could work) × quality (good of all made). Shown in the inspector,
     the 통계 tab, the CSV and the report.
-  - **시나리오 비교 → 반복**: 3, 5 or 10 runs, each with its own seed.
+  - **시나리오 비교 → 반복**: 3, 5, 10 or 20 runs, each with its own seed.
     Parts an hour and lead time are shown as mean ± the 95 % confidence
     interval (Student's t). `kynex compare --reps N` does the same.
+    **±5 % 될 때까지** (2 %, 1 %) runs each until the interval is that
+    narrow, up to 100 times (`--precision`).
   - **시나리오 비교 → 변수 탐색**: pick a component, one of its
     settings (a station's cycle, a buffer's capacity, a source's feed,
     MTBF…) and up to 12 values. The cell as it stands runs at each value,

@@ -326,6 +326,8 @@
           <label class="muted" title="개당 원가와 회수 기간을 셈하는 기준">연간 가동<input type="number" class="num flow-num" id="cost-hours" min="0" step="100" placeholder="4000">시간</label>
           <label class="muted">감가<input type="number" class="num flow-num" id="cost-years" min="0" step="1" placeholder="5">년</label>
           <label class="muted" title="부품 하나가 재료비를 빼고 벌어 오는 돈: 회수 기간 계산에">부품당 이익<input type="number" class="num flow-num" id="cost-margin" min="0" step="100">원</label>
+          <label class="muted" title="전기 1 kWh의 값: 설비의 소비 전력을 넣으면 전기 요금과 개당 원가에 들어갑니다 (기본 180원)">전기<input type="number" class="num flow-num" id="cost-tariff" min="0" step="10" placeholder="180">원/kWh</label>
+          <label class="muted" title="전기 1 kWh에 나오는 CO₂ (기본 0.42 kg)">CO₂<input type="number" class="num flow-num" id="cost-carbon" min="0" step="0.01" placeholder="0.42">kg/kWh</label>
           <button class="chip-btn" id="st-csv" title="요약, 장비별 상태 시간, 완성 시각, 전체 구간을 CSV로 내려받기 (엑셀에서 열림)">CSV 내보내기</button>
           <button class="chip-btn" id="st-report" title="차트와 표를 한 장에: 인쇄하거나 PDF로 저장">보고서 (PDF)</button>
         </div>
@@ -346,9 +348,19 @@
             <option value="3">3회 반복</option>
             <option value="5">5회 반복</option>
             <option value="10">10회 반복</option>
+            <option value="20">20회 반복</option>
+            <option value="auto-0.05">±5% 될 때까지</option>
+            <option value="auto-0.02">±2% 될 때까지</option>
+            <option value="auto-0.01">±1% 될 때까지</option>
           </select>
           <button class="chip-btn" id="sc-run" title="저장한 시나리오를 모두 실행해 비교">▶ 모두 실행</button>
           <button class="chip-btn" id="sc-csv" title="비교 결과를 CSV로 내려받기">CSV</button>
+        </div>
+        <div class="sc-progress" id="sc-progress" hidden>
+          <span id="sc-progress-what"></span>
+          <progress id="sc-progress-bar" max="100" value="0"></progress>
+          <span class="num" id="sc-progress-at"></span>
+          <button class="chip-btn" id="sc-stop" title="실행을 멈춥니다. 앞서 나온 결과는 그대로 둡니다">■ 중지</button>
         </div>
         <div class="sc-list" id="sc-list"></div>
         <div class="sc-bar" title="지금 구성에서 컴포넌트 설정 하나를 여러 값으로 바꿔 가며 실행해 비교합니다 (위의 실행 시간·반복 횟수로)">
@@ -359,6 +371,24 @@
           <button class="chip-btn" id="sw-run" title="값마다 실행해 비교">▶ 탐색</button>
         </div>
         <div class="sc-list" id="sw-list"></div>
+        <div class="sc-bar">
+          <span class="muted" title="지금 구성을 위의 실행 시간·반복 횟수로 여러 번 실행해 답을 찾습니다">분석</span>
+          <button class="chip-btn" id="an-warmup" title="라인이 채워져 정상 상태가 되기까지 걸리는 시간을 찾습니다">워밍업 찾기</button>
+          <button class="chip-btn" id="an-sense" title="설정을 하나씩 10% 좋게 바꿔 보고, 시간당 생산량이 가장 많이 느는 순서로 보여 줍니다">개선 효과 순위</button>
+          <button class="chip-btn" id="an-opt-open" aria-expanded="false" aria-controls="an-opt" title="여러 설정을 함께 바꿔 가며 가장 좋은 조합을 찾습니다">최적 조합 찾기</button>
+        </div>
+        <div class="an-opt" id="an-opt" hidden>
+          <div id="an-vary"></div>
+          <div class="sc-bar">
+            <button class="chip-btn" id="an-add">+ 변수</button>
+            <span class="sc-gap"></span>
+            <label class="muted">목표<select id="an-goal"><option value="rate">시간당 생산량 최대</option><option value="cost">개당 원가 최소</option><option value="lead">리드타임 최소</option></select></label>
+            <label class="muted" title="시간당 이만큼은 나와야 하는 조건 (비우면 없음)">시간당 최소<input type="number" class="num" id="an-least" min="0" step="1"></label>
+            <label class="muted" title="조합이 많으면 이만큼만 골라 실행합니다">최대 시도<input type="number" class="num" id="an-tries" min="2" max="1000" step="10" value="60"></label>
+            <button class="chip-btn" id="an-opt-run">▶ 찾기</button>
+          </div>
+        </div>
+        <div class="sc-list" id="an-list"></div>
         <p class="sc-note muted">프로그램을 반복 실행하고, 작업자가 투입대를 계속 채우고 배출대의 완성품을 치운다고 봅니다.</p>
       </div>
     </div>

@@ -47,6 +47,15 @@ pub struct Carry {
 }
 
 impl Carry {
+    /// Seconds from `time` until a part no robot could take is tried again.
+    pub fn due_in(&self, time: f64) -> f64 {
+        self.tried
+            .values()
+            .map(|t| t + RETRY - time)
+            .filter(|due| *due > 1e-9)
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Robots carrying a process flow's parts: each part waiting for one
     /// given to an idle robot with a grip point that reaches both where it
     /// is and where it goes, a program made for it there and then — above
@@ -119,7 +128,7 @@ impl Carry {
             if self
                 .tried
                 .get(&part)
-                .is_some_and(|t| time - t < RETRY && time >= *t)
+                .is_some_and(|t| time - t < RETRY - 1e-9 && time >= *t)
             {
                 continue;
             }

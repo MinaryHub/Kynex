@@ -20,6 +20,15 @@ fn floor(items: &[(&str, f64, f64, Value)]) -> (Document, Cell, Vec<u64>) {
     let mut uids = Vec::new();
     for (k, (uid, name, kind)) in library.roles().into_iter().enumerate() {
         cell.ensure(uid, name, kind);
+        // At its speed at once unless a test says else: the times below are
+        // those of the way at one speed.
+        if kind == Kind::Amr {
+            ask(
+                &mut cell,
+                &doc,
+                json!({"op": "role", "object": uid.to_string(), "kind": "amr", "props": {"accel": 0.0}}),
+            );
+        }
         if !items[k].3.is_null() {
             ask(
                 &mut cell,
@@ -1340,8 +1349,132 @@ fn configurable_amr_fleet_settings_control_reach_load_and_dispatch() {
     ask(&mut cell, &doc, json!({"op": "flow", "action": "start"}));
     run(&mut cell, &doc, 0.0, 20.0);
     assert!(
-        cell.flow_stats.sunk >= 1,
+        cell.flow_stats.leads.n >= 1,
         "AMR should serve stop 6 m away when amr_near=7 m (problem={:?})",
         cell.flow_problem
     );
+}
+
+/// Four stops in a line 4 m apart, both ways, and AMRs with a pull of
+/// 0.5 m/s² at the stops `at` names.
+fn straight(at: &[f64]) -> (Document, Cell, Vec<u64>, Vec<u64>) {
+    let mut items: Vec<(&str, f64, f64, Value)> = at
+        .iter()
+        .map(|x| ("amr", *x, 0.0, json!({"accel": 0.5, "speed": 1.0})))
+        .collect();
+    items.extend((0..5).map(|k| ("amr_stop", 4.0 * k as f64, 0.0, Value::Null)));
+    items.push(("amr_stop", 8.0, 4.0, Value::Null));
+    let (doc, mut cell, u) = floor(&items);
+    let (amrs, stops) = u.split_at(at.len());
+    for w in stops[..5].windows(2) {
+        lanes(&mut cell, &doc, w[0], &[w[1]]);
+    }
+    let mut from_c = vec![stops[1], stops[3], stops[5]];
+    from_c.sort_unstable();
+    lanes(&mut cell, &doc, stops[2], &from_c);
+    (doc, cell, amrs.to_vec(), stops.to_vec())
+}
+
+/// Up to speed, straight on through the stops between, and down again: the
+/// time of one long way, not of a stand at each stop.
+#[test]
+fn an_amr_gathers_speed_and_goes_straight_on_through() {
+    for step in [0.05, 0.31, 20.0] {
+        let (doc, mut cell, amrs, stops) = straight(&[0.0]);
+        cell.tick(&doc, 0.0, Instant::now());
+        cell.drive(&doc, amrs[0], stops[4]).unwrap();
+        // 16 m at 1 m/s and 0.5 m/s²: 2 s and 1 m each to get up to speed
+        // and to stand, 14 s between.
+        let mut t = 0.0;
+        while t < 18.0 - 1e-9 {
+            t = f64::min(t + step, 17.999);
+            cell.tick(&doc, t, Instant::now());
+            let at = cell.rovers[&amrs[0]].at.x;
+            let should = if t < 2.0 {
+                t * t / 4.0
+            } else if t < 16.0 {
+                t - 1.0
+            } else {
+                16.0 - (18.0 - t).powi(2) / 4.0
+            };
+            assert!(
+                (at - should).abs() < 1e-6,
+                "step {step} at {t}: {at}, {should}"
+            );
+            if t >= 17.999 {
+                break;
+            }
+        }
+        cell.tick(&doc, 18.001, Instant::now());
+        assert_eq!(cell.rovers[&amrs[0]].at.x, 16.0);
+        assert_eq!(cell.rovers[&amrs[0]].v, 0.0);
+        // Only the stop it stands at is still its own.
+        let held: Vec<u64> = cell.holds.keys().copied().collect();
+        assert_eq!(held, [stops[4]]);
+    }
+}
+
+/// One ahead in the way: it brakes to stand at the stop before, and sets
+/// out from a stand once that one has gone; the two never at one stop.
+#[test]
+fn an_amr_brakes_for_the_one_ahead() {
+    let (doc, mut cell, amrs, stops) = straight(&[0.0, 12.0]);
+    let (one, two) = (amrs[0], amrs[1]);
+    // The other driven to the third stop, holding it.
+    cell.tick(&doc, 0.0, Instant::now());
+    cell.drive(&doc, two, stops[2]).unwrap();
+    let before = 30.0;
+    cell.tick(&doc, before, Instant::now());
+    assert_eq!(cell.rovers[&two].at.x, 8.0);
+    cell.drive(&doc, one, stops[4]).unwrap();
+    // It is at speed when it asks for the stop the other stands at.
+    cell.tick(&doc, before + 2.5, Instant::now());
+    assert!((cell.rovers[&one].v - 1.0).abs() < 1e-9);
+    cell.tick(&doc, before + 12.0, Instant::now());
+    let r = &cell.rovers[&one];
+    assert!((r.at.x - 4.0).abs() < 1e-9 && r.v == 0.0, "{r:?}");
+    assert!(cell.blocked.contains_key(&one));
+    // The other gone aside: a quarter turn and 4 m; the first then on, up to
+    // speed from a stand.
+    cell.drive(&doc, two, stops[5]).unwrap();
+    let mut t = before + 12.0;
+    while t < 90.0 {
+        t += 0.1;
+        cell.tick(&doc, t, Instant::now());
+        let (a, b) = (cell.rovers[&one].at, cell.rovers[&two].at);
+        assert!(a.distance(b) > 2.5, "{t}: {a} {b}");
+    }
+    assert_eq!(cell.rovers[&one].at.x, 16.0);
+    assert!(cell.flow_problem.is_none());
+}
+
+/// An AMR newly placed gathers speed; one saved before that was known goes
+/// on as it did, whichever comes first: its equipment or its role.
+#[test]
+fn a_project_from_before_acceleration_drives_as_it_did() {
+    let mut library = crate::library::Library::default();
+    library.handle(&json!({"op": "place", "template": "amr", "at": [0, 0, 0]}).to_string());
+    let mut doc = Document::new();
+    library.apply(&mut doc);
+    let (uid, name, kind) = library.roles().remove(0);
+    let mut placed = Cell::default();
+    placed.ensure(uid, name.clone(), kind);
+    let accel = |cell: &Cell| cell.components[0].props.accel;
+    assert_eq!(accel(&placed), 0.5);
+    // Saved now, it is kept; saved then, there was none.
+    let now = placed.to_saved();
+    let mut then = now.clone();
+    then[0]["props"].as_object_mut().unwrap().remove("accel");
+    for (saved, is) in [(now, 0.5), (then, 0.0)] {
+        for equipment_first in [true, false] {
+            let mut cell = Cell::from_saved(saved.clone());
+            if equipment_first {
+                cell.ensure(uid, name.clone(), kind);
+            }
+            cell.adopt(&doc);
+            cell.ensure(uid, name.clone(), kind);
+            assert_eq!(cell.components.len(), 1);
+            assert_eq!(accel(&cell), is, "{equipment_first}");
+        }
+    }
 }

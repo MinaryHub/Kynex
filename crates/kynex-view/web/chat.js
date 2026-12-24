@@ -117,7 +117,7 @@ const TOOLS = [
   {
     name: 'set_flow_role',
     description:
-      'Sets the role of a component and its props: kind source, station, buffer, sink or conveyor; props such as feed (s), cycle (s), capacity, carrier (0 straight, 1 AMR, 2 operator, 3 robot), rule (0 in turn, 1 fewest waiting, 2 random, 3 by share), scrap (share), mtbf/mttr (s), speed (m/s).',
+      'Sets the role of a component and its props: kind source, station, buffer, sink or conveyor; props such as feed (s), cycle (s), capacity, carrier (0 straight, 1 AMR, 2 operator, 3 robot), rule (0 in turn, 1 fewest waiting, 2 random, 3 by share), scrap (share), mtbf/mttr (s), speed (m/s), power and standby (kW), accel (m/s², AMR), dist (how the time varies: 0 fixed, 1 uniform, 2 triangular, 3 normal, 4 exponential, 5 lognormal, 6 gamma, 7 Weibull) with spread (s: half-width for 1 and 2, standard deviation for 3 and 5–7).',
     parameters: {
       type: 'object',
       properties: {
@@ -167,6 +167,46 @@ const TOOLS = [
       type: 'object',
       properties: { seconds: { type: 'number' } },
       required: ['seconds'],
+    },
+  },
+  {
+    name: 'compare_scenarios',
+    description:
+      'Runs every saved scenario and compares them: parts per hour with its 95% interval, the difference from the first scenario (vs: diff, ci, and sure — whether it is more than chance), lead time, bottleneck, cost. With save_name, the present setup is saved as a scenario of that name first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        save_name: { type: 'string', description: 'Save the present setup under this name first; a scenario of the same name is saved over.' },
+        run: { type: 'boolean', description: 'false: only save, and return the last comparison.' },
+        hours: { type: 'number', description: 'Simulated hours for each run (default 1).' },
+        reps: { type: 'integer', description: 'Runs of each scenario (default 5).' },
+      },
+    },
+  },
+  {
+    name: 'run_study',
+    description:
+      'Studies the present setup by running it many times; nothing in it changes. warmup: how long until it is steady, and how long to run. sensitivity: each setting made 10% better, one at a time, ranked by the gain in parts per hour — what is most worth improving. optimise: the best of several settings together, each over a range. Results carry 95% intervals; only call a difference real where it is sure.',
+    parameters: {
+      type: 'object',
+      properties: {
+        study: { type: 'string', description: 'warmup, sensitivity or optimise.' },
+        hours: { type: 'number', description: 'Simulated hours for each run (default 1).' },
+        reps: { type: 'integer', description: 'Runs of each setup (default 5).' },
+        vary: { type: 'string', description: 'For optimise, a JSON array of the settings to change, in the units get_state shows: [{"component":"Station 1","prop":"cycle","from":10,"to":30,"step":5}].' },
+        goal: { type: 'string', description: 'For optimise: rate (most per hour, default), cost (least per part) or lead (shortest time in the flow).' },
+        least_rate: { type: 'number', description: 'For optimise: parts per hour it must reach.' },
+      },
+      required: ['study'],
+    },
+  },
+  {
+    name: 'fit_times',
+    description: 'Finds which distribution measured times fit best. Returns fits, the best first: dist and spread are the props of the same name, mean the cycle (or feed). Set them with set_flow_role.',
+    parameters: {
+      type: 'object',
+      properties: { times: { type: 'array', items: { type: 'number' }, description: 'Measured times in seconds, five or more.' } },
+      required: ['times'],
     },
   },
   {
@@ -610,6 +650,23 @@ export class ChatPanel {
         for (let k = 0; k < s * 4 && !this.stopped; k++) await sleep(250);
         return { ok: true, waited: s };
       }
+      case 'compare_scenarios': {
+        if (a.save_name) {
+          const saved = await post({ op: 'scenario', action: 'save', name: String(a.save_name) });
+          if (!saved.ok) return saved;
+          await this.settle();
+        }
+        const last = (s) => ({ ok: true, scenarios: s.list?.map((x) => x.name), compared: s.compared });
+        if (a.run === false) return last(this.ctx.scenarios());
+        return this.studied({ action: 'run', seconds: (Number(a.hours) || 1) * 3600, reps: Number(a.reps) || 5 }, last);
+      }
+      case 'run_study': {
+        const vary = a.vary == null || a.vary === '' ? undefined : (typeof a.vary === 'string' ? JSON.parse(a.vary) : a.vary).map((v) => ({ object: this.component(v.component).object, prop: v.prop, from: Number(v.from), to: Number(v.to), step: Number(v.step) }));
+        const study = a.study === 'optimize' ? 'optimise' : a.study;
+        return this.studied({ action: 'study', study, seconds: (Number(a.hours) || 1) * 3600, reps: Number(a.reps) || 5, vary, goal: a.goal || 'rate', least_rate: Number(a.least_rate) || 0 }, (s) => ({ ok: !s.studied?.error, ...s.studied }));
+      }
+      case 'fit_times':
+        return post({ op: 'fit_times', times: (a.times ?? []).map(Number) });
       case 'kynex_request': {
         const req = objectOf(a.request);
         const op = String(req.op ?? '');
@@ -635,6 +692,23 @@ export class ChatPanel {
     }
   }
 
+  // Begins a comparison or a study and gives `answer` of the scenarios'
+  // state once it has ended. Stopped with the conversation.
+  async studied(request, answer) {
+    const begun = this.ctx.scenarios().begun ?? 0;
+    const r = await post({ op: 'scenario', ...request });
+    if (!r.ok) return r;
+    for (;;) {
+      await sleep(200);
+      const s = this.ctx.scenarios();
+      if ((s.begun ?? 0) > begun && !s.comparing && !s.sweeping && !s.studying) return answer(s);
+      if (this.stopped) {
+        await post({ op: 'scenario', action: 'stop' });
+        return { ok: false, error: 'stopped by the user' };
+      }
+    }
+  }
+
   // The scene and flow, cut short where large.
   state(filter) {
     const want = (filter ?? '').toLowerCase();
@@ -657,6 +731,9 @@ export class ChatPanel {
         per_hour: f.per_hour != null ? Math.round(f.per_hour * 10) / 10 : null,
         wip: f.wip,
         scrapped: f.scrapped,
+        wip_mean: f.wip_mean != null ? round(f.wip_mean) : undefined,
+        lead_s: f.lead ? { mean: round(f.lead_mean), p50: round(f.lead.p50), p95: round(f.lead.p95), worked: round(f.lead.worked), carried: round(f.lead.carried), waited: round(f.lead.waited) } : undefined,
+        energy: f.power ? { kwh: round(f.power.kwh), kwh_per_part: f.power.per_part, kg_co2: round(f.power.carbon) } : undefined,
         problem: f.problem ?? null,
         stations: (f.stations ?? []).map((s) => ({ name: s.name, busy: s.busy != null ? Math.round(s.busy * 100) / 100 : undefined, good: s.good, oee: s.oee != null ? Math.round(s.oee * 100) / 100 : undefined })),
       },
@@ -689,11 +766,11 @@ function pickProps(c) {
   const p = c.props ?? {};
   const keys = {
     source: ['feed', 'look', 'capacity', 'kanban', 'carrier', 'rule', 'policy'],
-    station: ['cycle', 'takes', 'makes', 'capacity', 'carrier', 'rule', 'scrap', 'mtbf', 'mttr', 'join', 'look'],
+    station: ['cycle', 'takes', 'makes', 'capacity', 'carrier', 'rule', 'scrap', 'dist', 'spread', 'mtbf', 'mttr', 'fail_shape', 'power', 'standby', 'join', 'look'],
     buffer: ['capacity', 'carrier', 'rule', 'policy'],
     conveyor: ['speed', 'feed', 'drain', 'carrier', 'rule'],
     sink: [],
-    amr: ['speed', 'battery'],
+    amr: ['speed', 'accel', 'battery'],
     amr_stop: ['charger'],
     operator: ['speed'],
   }[c.kind] ?? [];

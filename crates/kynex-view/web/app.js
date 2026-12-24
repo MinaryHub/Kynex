@@ -1408,6 +1408,7 @@ const timelinePanel = new TimelinePanel({
   toast,
   toggle: (on) => setToggle('timeline', on),
   select: (uid) => select(uid),
+  nameOf: (object) => chatPanel.nameOf(object),
   refuseWhileRunning: () => refuseWhileRunning(),
 });
 
@@ -1418,6 +1419,7 @@ const chatPanel = new ChatPanel({
   project: () => projectPanel.state?.name ?? null,
   paused: () => paused(),
   speed: () => robotPanel.clock?.speed ?? 1,
+  scenarios: () => timelinePanel.scenarios,
   toast,
 });
 

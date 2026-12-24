@@ -16,6 +16,8 @@
 
 use kreate_math::DQuat;
 
+use super::chance::{self, For, Stream};
+use super::events::EPS;
 use super::*;
 
 /// Where a part of a process flow is.
@@ -80,6 +82,8 @@ pub struct Station {
     pub down: f64,
     pub blocked: f64,
     pub starved: f64,
+    /// Of its seconds at work, those changing over.
+    pub setting: f64,
     pub ideal_work: f64,
     pub current_ideal: f64,
     pub good: u64,
@@ -102,10 +106,20 @@ pub struct Stats {
     /// sampled as it runs.
     pub series: Vec<[f64; 3]>,
     pub sampled: f64,
-    pub sunk: u64,
-    pub lead_sum: f64,
-    pub lead_min: Option<f64>,
-    pub lead_max: f64,
+    /// The parts out, by the time each took; and all their seconds worked
+    /// on and on their way (see `figures`).
+    pub leads: figures::Spread,
+    pub worked: f64,
+    pub carried: f64,
+    /// Seconds it ran: stopped, they do not go on.
+    pub ran: f64,
+    /// Parts in the flow, summed over its seconds, and the most at once;
+    /// and what stood at each piece of it.
+    pub wip_time: f64,
+    pub wip_most: u32,
+    pub held: BTreeMap<u64, figures::Held>,
+    /// What each piece drew, kilowatt-hours.
+    pub kwh: BTreeMap<u64, f64>,
 }
 
 /// Room between parts set out on a component, metres.
@@ -256,6 +270,10 @@ pub struct Settings {
     pub hours: f64,
     pub years: f64,
     pub margin: f64,
+    /// What a kilowatt-hour costs (won) and gives off (kilograms of CO₂); 0,
+    /// the usual (see `figures`).
+    pub tariff: f64,
+    pub carbon: f64,
     /// AMR fleet tuning: load/unload time (s, 0 = default LOAD 5 s), stop
     /// service radius (m, 0 = default NEAR 4 m), low-battery return share
     /// (0 = default LOW 0.2), and dispatch policy (0 = nearest, 1 = FIFO,
@@ -286,6 +304,8 @@ impl Settings {
         set_f(&mut self.hours, "hours", 1.0e6);
         set_f(&mut self.years, "years", 1.0e6);
         set_f(&mut self.margin, "margin", 1.0e9);
+        set_f(&mut self.tariff, "tariff", 1.0e6);
+        set_f(&mut self.carbon, "carbon", 1.0e3);
         set_f(&mut self.amr_load, "amr_load", 600.0);
         set_f(&mut self.amr_near, "amr_near", 50.0);
         set_f(&mut self.amr_low, "amr_low", 0.95);
@@ -302,6 +322,8 @@ impl Settings {
             "hours": self.hours,
             "years": self.years,
             "margin": self.margin,
+            "tariff": self.tariff,
+            "carbon": self.carbon,
             "amr_load": self.amr_load,
             "amr_near": self.amr_near,
             "amr_low": self.amr_low,
@@ -344,6 +366,15 @@ impl Settings {
         )
     }
 
+    /// Won and kilograms of CO₂ a kilowatt-hour: as set, or the usual.
+    pub fn power_rates(self) -> (f64, f64) {
+        let or = |x: f64, usual: f64| if x > 0.0 { x } else { usual };
+        (
+            or(self.tariff, figures::TARIFF),
+            or(self.carbon, figures::CARBON),
+        )
+    }
+
     pub fn is_default(self) -> bool {
         self == Self::default()
     }
@@ -356,42 +387,60 @@ impl Settings {
         let period = (self.work + self.rest) * 60.0;
         t.rem_euclid(period) >= self.work * 60.0
     }
+
+    /// Seconds from `t` into the flow until work turns to rest, or rest to
+    /// work: never, with no calendar.
+    pub fn turns_in(self, t: f64) -> f64 {
+        if self.rest <= 0.0 || self.work <= 0.0 {
+            return f64::INFINITY;
+        }
+        let (work, period) = (self.work * 60.0, (self.work + self.rest) * 60.0);
+        let at = t.rem_euclid(period);
+        if at < work {
+            work - at
+        } else {
+            period - at
+        }
+    }
 }
 
 /// Each piece's dock: where a carrier stops at it, by the piece.
 type DockPoints = BTreeMap<u64, (DVec3, DVec3, DVec3)>;
 impl Cell {
-    /// The next random number of the flow, uniform in (0, 1): SplitMix64,
-    /// the same sequence for one seed.
-    pub(super) fn uniform(&mut self) -> f64 {
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    /// The stream of random numbers for `what` at component `object`.
+    fn stream(&mut self, object: u64, what: For) -> &mut Stream {
+        // Never seeded, as one just reset.
+        let seed = if self.seed == 0 { SEED } else { self.seed };
+        self.streams
+            .entry((object, what))
+            .or_insert_with(|| Stream::new(seed, object, what))
     }
 
-    /// A time about `mean`, as `dist` and `spread` say (see `Props::dist`);
-    /// never below zero.
-    pub(super) fn draw(&mut self, mean: f64, dist: u32, spread: f64) -> f64 {
-        let x = match dist {
-            1 => mean + spread * (2.0 * self.uniform() - 1.0),
-            2 => mean + spread * (self.uniform() - self.uniform()),
-            3 => {
-                // Box–Muller.
-                let (a, b) = (self.uniform(), self.uniform());
-                mean + spread * (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
-            }
-            4 => -mean * self.uniform().ln(),
-            _ => mean,
+    /// The work station `c` does before it next breaks down, seconds.
+    fn next_failure(&mut self, c: &Component) -> f64 {
+        let shape = if c.props.fail_shape > 0.0 {
+            c.props.fail_shape
+        } else {
+            1.0
         };
-        x.max(0.0)
+        chance::weibull(self.stream(c.object, For::Fail), c.props.mtbf, shape)
+    }
+
+    /// How long station `c`'s next repair takes, seconds.
+    fn next_repair(&mut self, c: &Component) -> f64 {
+        let (mean, cv) = (c.props.mttr, c.props.mttr_cv);
+        let dist = if cv > 0.0 {
+            chance::LOGNORMAL
+        } else {
+            chance::EXPONENTIAL
+        };
+        chance::draw(self.stream(c.object, For::Repair), mean, dist, mean * cv)
     }
 
     /// Starts the flow's random numbers again from `seed`.
     pub fn seed_flow(&mut self, seed: u64) {
-        self.rng = seed;
+        self.seed = seed;
+        self.streams.clear();
     }
 }
 
@@ -414,6 +463,7 @@ impl Cell {
                     );
                 }
                 self.flow_on = true;
+                self.fresh = true;
                 self.belts_held = false;
                 self.flow_stats.from.get_or_insert(now);
                 self.flow_start.get_or_insert(now);
@@ -448,7 +498,7 @@ impl Cell {
                 self.charging.clear();
                 self.station_doors.clear();
                 self.station_door_wanted.clear();
-                self.rng = SEED;
+                self.seed_flow(SEED);
                 self.warmed = false;
                 for orders in self.orders.values_mut() {
                     for o in orders {
@@ -517,8 +567,9 @@ impl Cell {
                         std::iter::repeat_n(k as u8, (w / least).round().min(100.0) as usize)
                     })
                     .collect();
+                let from = self.stream(object, For::Product);
                 for i in (1..fill.len()).rev() {
-                    let j = ((self.uniform() * (i + 1) as f64) as usize).min(i);
+                    let j = ((from.uniform() * (i + 1) as f64) as usize).min(i);
                     fill.swap(i, j);
                 }
                 self.bags.insert(object, fill);
@@ -527,7 +578,7 @@ impl Cell {
                 return p;
             }
         }
-        let mut x = self.uniform() * total;
+        let mut x = self.stream(object, For::Product).uniform() * total;
         for (k, w) in mix.iter().enumerate() {
             if x < *w {
                 return k as u8;
@@ -809,7 +860,7 @@ impl Cell {
     /// How many parts station `t` may hold at once, as set: for a machine
     /// with a door, one unless set; never fewer than it takes for a cycle;
     /// none, if it has no such limit (only as many as may wait).
-    fn holds_of(&self, t: &Component) -> Option<u32> {
+    pub(super) fn holds_of(&self, t: &Component) -> Option<u32> {
         if t.kind != Kind::Station {
             return None;
         }
@@ -942,14 +993,76 @@ impl Cell {
         }
     }
 
+    /// Counts the `dt` seconds just gone by to what each station was doing
+    /// over them: at rest, broken down, at work, under maintenance, holding
+    /// what it cannot send on, or with nothing to work on. What waits
+    /// meanwhile — a cycle on a station broken down, everything at rest — has
+    /// its end put off by as long.
+    pub(super) fn flow_accrue(&mut self, dt: f64, resting: bool) {
+        let from = self.last_tick.unwrap_or(0.0) - dt;
+        let works: Vec<(u64, bool)> = self
+            .components
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Station | Kind::Source))
+            .map(|c| (c.object, c.kind == Kind::Station))
+            .collect();
+        for (object, station) in works {
+            let s = self.stations.entry(object).or_default();
+            if resting {
+                s.rested += dt;
+                for end in [
+                    s.working.as_mut().map(|w| &mut w.0),
+                    s.setup_until.as_mut(),
+                    s.down_until.as_mut(),
+                    s.pm_until.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *end += dt;
+                }
+            } else if !station {
+                s.fed += dt;
+            } else if s.down_until.is_some() {
+                s.down += dt;
+                if let Some((end, _)) = s.working.as_mut() {
+                    *end += dt;
+                }
+                if let Some(end) = s.setup_until.as_mut() {
+                    *end += dt;
+                }
+            } else if s.working.is_some() {
+                s.busy += dt;
+                if s.setup_until.is_some_and(|until| until > from + EPS) {
+                    s.setting += dt;
+                }
+                for left in [s.pm_in.as_mut(), s.fail_in.as_mut()].into_iter().flatten() {
+                    *left -= dt;
+                }
+            } else if s.pm_until.is_some() {
+                s.maint += dt;
+            } else if !s.out.is_empty() {
+                s.blocked += dt;
+            } else {
+                s.starved += dt;
+            }
+        }
+    }
+
     /// Moves the flow on by `dt` seconds. Returns whether it runs, and
     /// whether anything happened: a part in, worked, moved on or out.
+    ///
+    /// The seconds gone by were counted before anything moved (`accrue`), to
+    /// what each station was doing over them; what is due now is done. Called with steps that end
+    /// where something is due (see `events`), and again with none (`dt` 0)
+    /// until nothing more happens, nothing waits for the next step to be
+    /// seen: a part done, sent on and the next begun, all at one moment.
     pub(super) fn flow_step(&mut self, doc: &Document, dt: f64) -> (bool, bool) {
         if !self.flow_on {
             return (false, false);
         }
         if let Some(target) = self.flow_until {
-            if self.flow_clock() >= target {
+            if self.flow_clock() >= target - EPS {
                 self.flow_on = false;
                 self.belts_held = true;
                 self.flow_until = None;
@@ -1016,7 +1129,7 @@ impl Cell {
             }
         }
         // Warmed up: what came before is left out of its figures.
-        if !self.warmed && self.flow_clock() >= self.flow_cfg.warmup {
+        if !self.warmed && self.flow_clock() >= self.flow_cfg.warmup - EPS {
             self.warmed = true;
             if self.flow_cfg.warmup > 0.0 {
                 self.just_warmed = true;
@@ -1029,6 +1142,7 @@ impl Cell {
                     s.down = 0.0;
                     s.blocked = 0.0;
                     s.starved = 0.0;
+                    s.setting = 0.0;
                     s.maint = 0.0;
                     s.rested = 0.0;
                     s.ideal_work = 0.0;
@@ -1039,23 +1153,8 @@ impl Cell {
             }
         }
         // At rest: nothing comes in, nothing is worked on; what is on its
-        // way gets there; the clock of each cycle waits.
+        // way gets there; the clock of each cycle waits (`flow_accrue`).
         if self.flow_cfg.resting(self.flow_clock()) {
-            for s in self.stations.values_mut() {
-                s.rested += dt;
-                if let Some((end, _)) = s.working.as_mut() {
-                    *end += dt;
-                }
-                if let Some(until) = s.setup_until.as_mut() {
-                    *until += dt;
-                }
-                if let Some(until) = s.down_until.as_mut() {
-                    *until += dt;
-                }
-                if let Some(until) = s.pm_until.as_mut() {
-                    *until += dt;
-                }
-            }
             let flow: Vec<Component> = self
                 .components
                 .iter()
@@ -1102,7 +1201,7 @@ impl Cell {
                     orders
                         .iter_mut()
                         .enumerate()
-                        .find(|(_, o)| o.at <= clock && o.released < o.qty)
+                        .find(|(_, o)| o.at <= clock + EPS && o.released < o.qty)
                         .map(|(k, o)| (k, o.product))
                 });
                 if let (Some((k, product)), true, true) = (next, pulled, room) {
@@ -1127,15 +1226,19 @@ impl Cell {
             }
             let s = self.stations.entry(c.object).or_default();
             // The first at once, then one every feed, as drawn.
-            s.fed += dt;
             let first = s.made == 0;
             if !pulled {
                 // Held back, it waits no longer than its feed when let go.
                 s.fed = s.fed.min(s.wait);
             }
-            if s.fed >= s.wait && room && pulled {
+            if s.fed >= s.wait - EPS && room && pulled {
                 let wait = if first && s.wait == 0.0 { 0.0 } else { s.wait };
-                let next = self.draw(c.props.feed, c.props.dist, c.props.spread);
+                let next = chance::draw(
+                    self.stream(c.object, For::Feed),
+                    c.props.feed,
+                    c.props.dist,
+                    c.props.spread,
+                );
                 let s = self.stations.entry(c.object).or_default();
                 s.fed -= wait;
                 s.wait = next;
@@ -1158,7 +1261,7 @@ impl Cell {
             .parts
             .iter()
             .filter_map(|p| match &p.flow {
-                Some(Place::Moving { to, end, .. }) if now >= *end => Some((p.uid, *to)),
+                Some(Place::Moving { to, end, .. }) if now >= *end - EPS => Some((p.uid, *to)),
                 _ => None,
             })
             .collect();
@@ -1166,6 +1269,12 @@ impl Cell {
             happened = true;
             if let Some(i) = self.part_index(uid) {
                 self.parts[i].rail = None;
+                // It is there, not where it was last seen on its way: sent
+                // on at once, it sets out from here.
+                if let Some(&(top, ..)) = docks.get(&to) {
+                    let half = self.parts[i].size().1 / 2.0;
+                    self.parts[i].world.translation = top + DVec3::Z * half;
+                }
             }
             let Some(&t) = by_object.get(&to) else {
                 // Its target gone: the part goes too.
@@ -1182,10 +1291,9 @@ impl Cell {
                         self.removed.push(uid);
                         let lead = now - p.born;
                         let st = &mut self.flow_stats;
-                        st.sunk += 1;
-                        st.lead_sum += lead;
-                        st.lead_min = Some(st.lead_min.map_or(lead, |m| m.min(lead)));
-                        st.lead_max = st.lead_max.max(lead);
+                        st.leads.add(lead);
+                        st.worked += p.spent.worked;
+                        st.carried += p.spent.carried;
                         let b = &mut st.by_product[(p.product as usize) % PRODUCTS.len()];
                         b.0 += 1;
                         b.1 += lead;
@@ -1239,44 +1347,27 @@ impl Cell {
             let s = self.stations.entry(c.object).or_default().clone();
             let mut s = s;
             if c.props.mtbf > 0.0 && s.fail_in.is_none() && s.down_until.is_none() {
-                s.fail_in = Some(self.draw(c.props.mtbf, 4, 0.0));
+                s.fail_in = Some(self.next_failure(c));
             }
             match s.down_until {
                 // Broken down: the work waits, its end put off.
-                Some(until) if now < until => {
-                    s.down += dt;
-                    if let Some((end, _)) = s.working.as_mut() {
-                        *end += dt;
-                    }
-                    if let Some(setup_end) = s.setup_until.as_mut() {
-                        *setup_end += dt;
-                    }
-                }
+                Some(until) if now < until - EPS => {}
                 Some(_) => {
                     s.down_until = None;
-                    s.fail_in = Some(self.draw(c.props.mtbf, 4, 0.0));
+                    s.fail_in = Some(self.next_failure(c));
                     happened = true;
                 }
                 None => {
-                    if s.working.is_some() {
-                        s.busy += dt;
-                        if let Some(left) = s.pm_in.as_mut() {
-                            *left -= dt;
-                        }
-                        if let Some(left) = s.fail_in.as_mut() {
-                            *left -= dt;
-                            if *left <= 0.0 {
-                                s.fail_in = None;
-                                let repair = self.draw(c.props.mttr, 4, 0.0);
-                                s.down_until = Some(now + repair);
-                                happened = true;
-                            }
-                        }
+                    if s.working.is_some() && s.fail_in.is_some_and(|left| left <= EPS) {
+                        s.fail_in = None;
+                        let repair = self.next_repair(c);
+                        s.down_until = Some(now + repair);
+                        happened = true;
                     }
                 }
             }
             if let Some((end, parts)) = s.working.clone().filter(|_| s.down_until.is_none()) {
-                if now >= end {
+                if now >= end - EPS {
                     s.working = None;
                     s.setup_until = None;
                     s.made += 1;
@@ -1287,7 +1378,8 @@ impl Cell {
                     // The first goes on as the product; the rest are in it.
                     // Scrap goes to the station's rework/reject route if set;
                     // otherwise it is discarded (and order parts are re-released).
-                    let scrapped = c.props.scrap > 0.0 && self.uniform() < c.props.scrap;
+                    let scrapped = c.props.scrap > 0.0
+                        && self.stream(c.object, For::Scrap).uniform() < c.props.scrap;
                     let has_rework = self
                         .rework
                         .get(&c.object)
@@ -1373,7 +1465,7 @@ impl Cell {
             // when its cycle in hand is done, over after its time.
             if c.props.pm_every > 0.0 {
                 match s.pm_until {
-                    Some(until) if now < until => s.maint += dt,
+                    Some(until) if now < until - EPS => {}
                     Some(_) => {
                         s.pm_until = None;
                         s.pm_in = Some(c.props.pm_every);
@@ -1381,7 +1473,7 @@ impl Cell {
                     }
                     None => {
                         let due = *s.pm_in.get_or_insert(c.props.pm_every);
-                        if due <= 0.0 && s.working.is_none() && s.down_until.is_none() {
+                        if due <= EPS && s.working.is_none() && s.down_until.is_none() {
                             s.pm_in = None;
                             s.pm_until = Some(now + c.props.pm_time.max(0.0));
                             happened = true;
@@ -1391,13 +1483,6 @@ impl Cell {
             } else {
                 s.pm_in = None;
                 s.pm_until = None;
-            }
-            if s.down_until.is_none() && s.pm_until.is_none() && s.working.is_none() {
-                if !s.out.is_empty() {
-                    s.blocked += dt;
-                } else {
-                    s.starved += dt;
-                }
             }
             // The parts it would take: the first `takes` waiting; or, as an
             // assembly of the links into it, the first from each.
@@ -1447,7 +1532,12 @@ impl Cell {
                     .and_then(|u| self.part_index(*u))
                     .map_or(0, |i| self.parts[i].product);
                 let mean = self.cycle_of(c, product);
-                let mut cycle = self.draw(mean, c.props.dist, c.props.spread);
+                let mut cycle = chance::draw(
+                    self.stream(c.object, For::Cycle),
+                    mean,
+                    c.props.dist,
+                    c.props.spread,
+                );
                 let changing = s.last.is_some_and(|l| l != product) && c.props.setup > 0.0;
                 if changing {
                     cycle += c.props.setup;
@@ -1466,7 +1556,7 @@ impl Cell {
 
         // Each belt of the flow: room for one more at its start; and the part
         // at its end, if it is the flow's, out to the conveyor's next.
-        self.belt_room.clear();
+        let had_room = std::mem::take(&mut self.belt_room);
         for b in self.belts(doc) {
             if !flow.iter().any(|c| c.object == b.object) {
                 continue;
@@ -1480,7 +1570,9 @@ impl Cell {
                 .filter(|p| p.held.is_none() && matches!(p.flow, None | Some(Place::Belt(_))))
                 .filter_map(|p| b.along_of(p).map(|x| (x, belt_gap(p.look, b.length))))
                 .collect();
-            let clear = !on.iter().any(|(x, g)| *x < start + *g);
+            let clear = !on
+                .iter()
+                .any(|(x, g)| *x < start + *g - super::events::HAIR);
             let gap = on
                 .iter()
                 .map(|(_, g)| *g)
@@ -1494,10 +1586,13 @@ impl Cell {
                     let s = self.stations.entry(b.object).or_default();
                     if !s.out.contains(&uid) {
                         s.out.push(uid);
+                        happened = true;
                     }
                 }
             }
         }
+        // A belt's start come clear: those waiting for it are looked at.
+        happened |= self.belt_room != had_room;
 
         // What is done goes on, to the first of its next with room.
         let mut coming = self.coming();
@@ -1602,7 +1697,7 @@ impl Cell {
                             .max_by_key(|k| self.room(next[*k], &coming)),
                         // Any of them, as it falls.
                         2 if !open.is_empty() => {
-                            let r = self.uniform();
+                            let r = self.stream(c.object, For::Way).uniform();
                             Some(open[((r * open.len() as f64) as usize).min(open.len() - 1)])
                         }
                         _ => open.first().copied(),
@@ -1714,7 +1809,7 @@ impl Cell {
         let every = (t / 400.0).max(5.0);
         if t >= self.flow_stats.sampled + every || self.flow_stats.series.is_empty() {
             let wip = self.parts.iter().filter(|p| p.flow.is_some()).count() as f64;
-            let sunk = self.flow_stats.sunk as f64;
+            let sunk = self.flow_stats.leads.n as f64;
             self.flow_stats.series.push([t, wip, sunk]);
             self.flow_stats.sampled = t;
             if self.flow_stats.series.len() > 1000 {
@@ -1733,12 +1828,25 @@ impl Cell {
     /// Each part of the flow where it now is: set out on the top of its
     /// component — worked on, then done, then waiting — or on its way.
     fn place_flow_parts(&mut self, docks: &BTreeMap<u64, (DVec3, DVec3, DVec3)>, now: f64) {
-        let mut spots: BTreeMap<u64, DVec3> = BTreeMap::new();
+        let mut spots: HashMap<u64, DVec3> = HashMap::with_capacity(self.parts.len());
+        // What stands at each place of the flow, and how much it holds.
+        let kinds: BTreeMap<u64, (Kind, usize)> = self
+            .components
+            .iter()
+            .filter(|c| c.kind.flow())
+            .map(|c| (c.object, (c.kind, c.props.capacity as usize)))
+            .collect();
+        let blocks: HashSet<u64> = self
+            .parts
+            .iter()
+            .filter(|p| matches!(p.look, BLOCK | BLOCKS))
+            .map(|p| p.uid)
+            .collect();
         // Parts of a look — car bodies, glass, panels — too big to set out
         // in rows on a table: in line at a station, the one worked on at it
         // and the others behind; in lanes in a store; as far apart as the
         // biggest of them needs. Each faces the way its station does.
-        let cars: BTreeMap<u64, (f64, f64, (f64, usize))> = self
+        let cars: HashMap<u64, (f64, f64, (f64, usize))> = self
             .parts
             .iter()
             .filter(|p| p.look > 0)
@@ -1750,7 +1858,7 @@ impl Cell {
                 )
             })
             .collect();
-        let mut facing: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut facing: HashMap<u64, f64> = HashMap::new();
         // Where each station's work in hand is shown in its equipment.
         let inside = self
             .docks_seen
@@ -1778,7 +1886,7 @@ impl Cell {
         }
         // Places given out this time, for those that have gone to give up
         // theirs.
-        let mut placed: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut placed: HashSet<u64> = HashSet::new();
         for p in &self.parts {
             if let Some(Place::Waiting { at, .. }) = &p.flow {
                 waiting_at.entry(*at).or_default().push(p.uid);
@@ -1790,11 +1898,10 @@ impl Cell {
             };
             // A belt's parts stay where the belt brought them: one waiting
             // at its end for a robot or an AMR is taken from there.
-            if self
-                .components
-                .iter()
-                .any(|c| c.object == *object && c.kind == Kind::Conveyor)
-            {
+            let Some(&(kind, holds)) = kinds.get(object) else {
+                continue;
+            };
+            if kind == Kind::Conveyor {
                 continue;
             }
             // The work in hand inside its equipment, side by side; the
@@ -1820,10 +1927,7 @@ impl Cell {
             // And those waiting here for an AMR.
             let order = order.chain(waiting_at.get(object).into_iter().flatten());
             let shelves = self.shelf_tops.get(object);
-            let store = self
-                .components
-                .iter()
-                .any(|c| c.object == *object && c.kind == Kind::Buffer);
+            let store = kind == Kind::Buffer;
             let order: Vec<u64> = order.copied().collect();
             let (pitch, lanes, (stack, high)) = order.iter().filter_map(|u| cars.get(u)).fold(
                 (0.0_f64, 0.0_f64, (0.0_f64, 1_usize)),
@@ -1858,20 +1962,11 @@ impl Cell {
                 .filter_map(|u| self.slots.get(u).filter(|s| s.0 == *object).map(|s| s.1))
                 .collect();
             // Blocks further apart than parts, two put together fitting.
-            let pitch = if order.iter().any(|u| {
-                self.part_index(*u)
-                    .is_some_and(|i| matches!(self.parts[i].look, BLOCK | BLOCKS))
-            }) {
+            let pitch = if order.iter().any(|u| blocks.contains(u)) {
                 BLOCK_PITCH
             } else {
                 PITCH
             };
-            // How many it holds, for a rack's shelves to share.
-            let holds = self
-                .components
-                .iter()
-                .find(|c| c.object == *object)
-                .map_or(0, |c| c.props.capacity as usize);
             for uid in &order {
                 let k = match self.slots.get(uid) {
                     Some(&(o, k)) if o == *object => k,
@@ -2126,7 +2221,7 @@ impl Cell {
     }
 
     /// The cost of the line as it ran: what was invested; its write-off and
-    /// its operators' wages an hour; what a part costs at the rate it came
+    /// its operators' wages and its power an hour; what a part costs at the rate it came
     /// out; and, with what a part brings in, the years to pay it back.
     pub fn cost(&self) -> Value {
         let (hours, years) = self.flow_cfg.horizon();
@@ -2137,20 +2232,23 @@ impl Cell {
             .map(|c| c.props.wage)
             .sum();
         let write_off = self.investment * 10000.0 / (hours * years);
-        let per_hour = write_off + wages;
         let st = &self.flow_stats;
-        let now = self.last_tick.unwrap_or(0.0);
-        let elapsed = st.from.map_or(0.0, |f| (now - f).max(0.0));
-        let rate = if elapsed > 0.0 {
-            st.sunk as f64 / elapsed * 3600.0
-        } else {
-            0.0
+        let an_hour = |x: f64| {
+            if st.ran > 0.0 {
+                x / st.ran * 3600.0
+            } else {
+                0.0
+            }
         };
-        let earned = self.flow_cfg.margin * rate - wages;
+        let power = an_hour(st.kwh.values().sum::<f64>()) * self.flow_cfg.power_rates().0;
+        let per_hour = write_off + wages + power;
+        let rate = an_hour(st.leads.n as f64);
+        let earned = self.flow_cfg.margin * rate - wages - power;
         json!({
             "investment": self.investment,
             "write_off": write_off,
             "wages": wages,
+            "power": power,
             "per_hour": per_hour,
             "per_part": (rate > 0.0).then(|| per_hour / rate),
             "payback": (self.flow_cfg.margin > 0.0 && earned > 0.0 && self.investment > 0.0)
@@ -2189,10 +2287,7 @@ impl Cell {
     /// could work, for each part made) and quality (good of all made).
     pub(super) fn oee(&self, c: &Component) -> Value {
         let s = self.stations.get(&c.object).cloned().unwrap_or_default();
-        let now = self.last_tick.unwrap_or(0.0);
-        let planned =
-            (self.flow_stats.from.map_or(0.0, |f| (now - f).max(0.0)) - s.rested - s.maint)
-                .max(0.0);
+        let planned = (self.flow_stats.ran - s.rested - s.maint).max(0.0);
         let run = (planned - s.down).max(0.0);
         let made = s.good + s.bad;
         let a = if planned > 0.0 { run / planned } else { 0.0 };
@@ -2228,6 +2323,7 @@ impl Cell {
             "good": s.good,
             "bad": s.bad,
             "busy": share(s.busy),
+            "setup": share(s.setting),
             "down": share(s.down),
             "blocked": share(s.blocked),
             "starved": share(s.starved),
@@ -2238,20 +2334,19 @@ impl Cell {
     /// The flow as a whole: running or not, what reached the sinks.
     pub fn flow_summary(&self) -> Value {
         let st = &self.flow_stats;
-        let now = self.last_tick.unwrap_or(0.0);
-        let elapsed = st.from.map_or(0.0, |f| (now - f).max(0.0));
-        json!({
+        let (elapsed, sunk) = (st.ran, st.leads.n);
+        let mut v = json!({
             "on": self.flow_on,
             // Run since the last reset: its figures are there to show.
             "started": st.from.is_some(),
             "elapsed": elapsed,
             "clock": self.flow_clock(),
             "until": self.flow_until,
-            "sunk": st.sunk,
-            "per_hour": if elapsed > 0.0 { st.sunk as f64 / elapsed * 3600.0 } else { 0.0 },
-            "lead_mean": (st.sunk > 0).then(|| st.lead_sum / st.sunk as f64),
-            "lead_min": st.lead_min,
-            "lead_max": (st.sunk > 0).then_some(st.lead_max),
+            "sunk": sunk,
+            "per_hour": if elapsed > 0.0 { sunk as f64 / elapsed * 3600.0 } else { 0.0 },
+            "lead_mean": st.leads.mean(),
+            "lead_min": (sunk > 0).then_some(st.leads.least),
+            "lead_max": (sunk > 0).then_some(st.leads.most),
             "wip": self.parts.iter().filter(|p| p.flow.is_some()).count(),
             "carrying": self.jobs.len(),
             "scrapped": st.scrapped,
@@ -2279,7 +2374,14 @@ impl Cell {
                 })
                 .collect::<Vec<_>>(),
             "problem": self.flow_problem,
-        })
+        });
+        // Added here: `json!` is as long above as it goes.
+        v["wip_mean"] = json!((elapsed > 0.0).then(|| st.wip_time / elapsed));
+        v["wip_most"] = json!(st.wip_most);
+        v["lead"] = self.leads_json();
+        v["held"] = self.held_json();
+        v["power"] = self.power_json();
+        v
     }
 }
 

@@ -26,6 +26,9 @@ use crate::program::{Action, Cond, Point, Program, Step};
 /// How often a moving robot is shown at a new pose, in real time.
 const FRAME: Duration = Duration::from_millis(33);
 
+/// Two moments this close are one, seconds: what rounding loses.
+const EPS: f64 = 1e-9;
+
 /// The simulation's clock: seconds, running at `speed` times real time.
 ///
 /// It stands still while paused, and while nothing runs by it: every
@@ -65,6 +68,12 @@ impl Clock {
         }
         self.last = Some(now);
         self.time
+    }
+
+    /// As far as the simulation got: the rest of the time it was moved on by
+    /// is not made up for.
+    pub fn held_to(&mut self, time: f64) {
+        self.time = self.time.min(time);
     }
 
     pub fn to_json(&self) -> Value {
@@ -117,6 +126,8 @@ pub struct Runner {
     /// The program's variables, 0 until set: kept from cycle to cycle, as
     /// a controller keeps them.
     vars: BTreeMap<String, i64>,
+    /// How many steps it has begun or done, all told.
+    progress: u64,
 }
 
 impl Runner {
@@ -143,7 +154,35 @@ impl Runner {
             origin: Vec::new(),
             jumps,
             vars: BTreeMap::new(),
+            progress: 0,
         })
+    }
+
+    /// How many steps it has begun or done: more than before, and it has
+    /// just told the cell something, or may have.
+    pub fn progress(&self) -> u64 {
+        self.progress
+    }
+
+    /// Whether it has yet to begin its first step.
+    pub fn begins(&self) -> bool {
+        self.progress == 0 && matches!(self.state, State::Begin)
+    }
+
+    /// Seconds from `time` until its move or its pause ends: none to wait
+    /// for while it waits for a machine, or has stopped.
+    pub fn due_in(&self, time: f64) -> f64 {
+        let due = match &self.state {
+            State::Moving { plan, from, .. } => from + plan.duration - time,
+            State::Until(end) => end - time,
+            _ => f64::INFINITY,
+        };
+        // Overdue — it was not looked at in time —: at the next look.
+        if due > EPS {
+            due
+        } else {
+            f64::INFINITY
+        }
     }
 
     /// Whether `cond` holds now.
@@ -206,6 +245,7 @@ impl Runner {
                 State::Done | State::Alarm(_) => break,
                 State::Begin => {
                     changed = true;
+                    self.progress += 1;
                     if self.step >= self.program.steps.len() {
                         if self.program.close {
                             self.cycles += 1;
@@ -224,7 +264,7 @@ impl Runner {
                 }
                 State::Moving { plan, from, chain } => {
                     let t = time - *from;
-                    let ended = t >= plan.duration;
+                    let ended = t >= plan.duration - EPS;
                     // The step shown running: the move under way.
                     self.step = chain[plan.segment_at(t).min(chain.len() - 1)];
                     let due = self
@@ -265,7 +305,7 @@ impl Runner {
                     self.next();
                 }
                 State::Until(end) => {
-                    if time < *end {
+                    if time < *end - EPS {
                         break;
                     }
                     self.next();
@@ -276,6 +316,7 @@ impl Runner {
     }
 
     fn next(&mut self) {
+        self.progress += 1;
         self.step += 1;
         self.state = State::Begin;
     }

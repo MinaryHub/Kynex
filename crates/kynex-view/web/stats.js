@@ -29,7 +29,8 @@ export function figures(d, activities) {
     (best, l) => (l.busy + l.down > ((best?.busy ?? 0) + (best?.down ?? 0)) ? l : best),
     null,
   );
-  // A cut followed by something else is a part made, when it ended.
+  // A cut followed by something else is a part made, when it ended. Of a long
+  // run only the last spans are told of: how many were made is KYNEX's count.
   const made = [];
   for (const l of d?.lanes || []) {
     l.spans.forEach(([, to, a], i) => {
@@ -37,18 +38,22 @@ export function figures(d, activities) {
     });
   }
   made.sort((a, b) => a.at - b.at);
-  const gaps = made.slice(1).map((m, i) => m.at - made[i].at);
-  const sum = gaps.reduce((s, g) => s + g, 0);
+  let [least, most] = [Infinity, 0];
+  for (let i = 1; i < made.length; i++) {
+    const gap = made[i].at - made[i - 1].at;
+    least = Math.min(least, gap);
+    most = Math.max(most, gap);
+  }
+  const count = made.length - 1;
+  const parts = Math.max(d?.parts ?? 0, made.length);
   return {
     elapsed,
-    parts: made.length,
-    perHour: elapsed > 0 ? (made.length / elapsed) * 3600 : 0,
+    parts,
+    perHour: elapsed > 0 ? (parts / elapsed) * 3600 : 0,
     lanes,
     made,
     bottleneck,
-    gaps: gaps.length
-      ? { mean: sum / gaps.length, min: Math.min(...gaps), max: Math.max(...gaps), count: gaps.length }
-      : null,
+    gaps: count > 0 ? { mean: (made[count].at - made[0].at) / count, min: least, max: most, count } : null,
   };
 }
 
@@ -81,22 +86,33 @@ export function stateChart(f, activities, escapeHtml) {
     .join('');
 }
 
-// Parts made against time: a step for each, from the start to now.
-export function throughputChart(f, { width = 560, height = 160 } = {}) {
+// Parts made against time, from the start to now: a step for each cut; or,
+// where a process flow ran, the parts out of it.
+export function throughputChart(f, flow, { width = 560, height = 160 } = {}) {
+  const series = flowed(flow) ? (flow.series ?? []) : [];
+  const out = series.length > 1;
+  const total = out ? flow.sunk : f.parts;
   const pad = { l: 34, r: 10, t: 10, b: 22 };
   const w = width - pad.l - pad.r;
   const h = height - pad.t - pad.b;
-  const T = Math.max(f.elapsed, 1e-9);
-  const N = Math.max(f.parts, 1);
+  const T = Math.max(out ? flow.elapsed : f.elapsed, 1e-9);
+  const N = Math.max(total, 1);
   const x = (t) => pad.l + (t / T) * w;
   const y = (n) => pad.t + h - (n / N) * h;
   let path = `M${x(0)},${y(0)}`;
-  f.made.forEach((m, i) => {
-    path += ` H${x(m.at).toFixed(1)} V${y(i + 1).toFixed(1)}`;
-  });
-  path += ` H${x(T).toFixed(1)}`;
+  if (out) {
+    for (const [at, , n] of series) path += ` L${x(Math.min(at, T)).toFixed(1)},${y(n).toFixed(1)}`;
+    path += ` L${x(T).toFixed(1)},${y(total).toFixed(1)}`;
+  } else {
+    // Those before the spans told of are at their first.
+    const before = f.parts - f.made.length;
+    f.made.forEach((m, i) => {
+      path += ` H${x(m.at).toFixed(1)} V${y(before + i + 1).toFixed(1)}`;
+    });
+    path += ` H${x(T).toFixed(1)}`;
+  }
   // The pace a whole run would keep: from the start to now, straight.
-  const pace = f.parts ? `<line x1="${x(0)}" y1="${y(0)}" x2="${x(T)}" y2="${y(f.parts)}" class="st-pace"/>` : '';
+  const pace = total ? `<line x1="${x(0)}" y1="${y(0)}" x2="${x(T)}" y2="${y(total)}" class="st-pace"/>` : '';
   // Seconds for a short run, minutes for a longer one: six ticks or so.
   const short = T < 120;
   const unit = short ? 1 : 60;
@@ -119,7 +135,7 @@ export function throughputChart(f, { width = 560, height = 160 } = {}) {
 }
 
 // Whether a process flow ran: its figures say more than machines' cuts.
-const flowed = (flow) => flow && (flow.sunk > 0 || flow.on || flow.wip > 0);
+export const flowed = (flow) => flow && (flow.sunk > 0 || flow.on || flow.wip > 0);
 
 // The summary as figures to show: a process flow's, if one ran — parts
 // out, an hour, in process, lead time — else the machines'; and the
@@ -132,6 +148,7 @@ export function summary(f, flow) {
       [t('배출'), n(flow.sunk)],
       [t('시간당'), n(flow.per_hour.toFixed(1))],
       [t('공정 중 (WIP)'), n(flow.wip)],
+      [t('평균 / 최대 WIP'), flow.wip_mean != null ? `${flow.wip_mean.toFixed(1)} / ${flow.wip_most}` : '—'],
       [t('리드타임 평균'), flow.lead_mean != null ? secs(flow.lead_mean) : '—'],
       [t('리드타임 최소 / 최대'), flow.lead_min != null ? `${secs(flow.lead_min)} / ${secs(flow.lead_max)}` : '—'],
     );
@@ -172,6 +189,141 @@ function lineChart(points, { width = 520, height = 130, unit = '' } = {}) {
   }
   ticks += `<text x="${pad.l - 6}" y="${y(V) + 4}" text-anchor="end">${Math.round(V)}${unit}</text><text x="${pad.l - 6}" y="${y(0) + 4}" text-anchor="end">0</text><line x1="${pad.l}" y1="${y(V)}" x2="${pad.l + w}" y2="${y(V)}" class="st-grid"/>`;
   return `<svg class="st-chart" viewBox="0 0 ${width} ${height}" width="100%">${ticks}<line x1="${pad.l}" y1="${y(0)}" x2="${pad.l + w}" y2="${y(0)}" class="st-axis"/><path d="${path}" class="st-line"/></svg>`;
+}
+
+// Of a part's time in the flow: what it was at, in the colours the timeline
+// has for the same, stepped to stand apart on its dark ground.
+const SPENT = [
+  ['worked', t('가공·작업'), '#199e70'],
+  ['carried', t('운반·이동'), '#8a6cf0'],
+  ['waited', t('기다림'), '#c98500'],
+];
+
+// How parts' times in the flow are spread: a bar for each stretch of time,
+// and where half, nine in ten and nineteen in twenty were through.
+function leadChart(lead, { width = 520, height = 150 } = {}) {
+  const { from, each, counts, over = 0 } = lead.bars;
+  if (counts.length < 2 || !(each > 0)) return `<p class="muted">${t('모든 부품의 리드타임이 거의 같습니다 ({s})', { s: secs(lead.p50) })}</p>`;
+  const pad = { l: 34, r: 10, t: 24, b: 20 };
+  const w = width - pad.l - pad.r;
+  const h = height - pad.t - pad.b;
+  const all = counts.reduce((s, n) => s + n, 0) + over;
+  const most = Math.max(...counts, over);
+  // The few that took far longer are one bar past the rest, a gap between.
+  const slots = counts.length + (over ? 1.5 : 0);
+  const step = w / slots;
+  const end = from + each * counts.length;
+  const x = (s) => pad.l + ((s - from) / each) * step;
+  const bars = (over ? [...counts, over] : counts)
+    .map((n, at) => {
+      const rest = at === counts.length;
+      const i = rest ? at + 0.5 : at;
+      const tall = (n / most) * h;
+      const range = rest ? t('{s} 넘음', { s: secs(end) }) : `${secs(from + i * each)} – ${secs(from + (i + 1) * each)}`;
+      const says = `${range}: ${t('{n}개', { n })} (${pct(n / all)})`;
+      return `<g><title>${says}</title><rect x="${(pad.l + i * step).toFixed(1)}" y="${pad.t}" width="${step.toFixed(1)}" height="${h}" fill="transparent"/>${
+        n ? `<rect x="${(pad.l + i * step + 1).toFixed(1)}" y="${(pad.t + h - tall).toFixed(1)}" width="${Math.max(1, step - 2).toFixed(1)}" height="${tall.toFixed(1)}" rx="${Math.min(3, step / 4).toFixed(1)}" class="st-column${rest ? ' rest' : ''}"/>` : ''
+      }</g>`;
+    })
+    .join('');
+  // Their names beside one another, however near the lines are to each
+  // other or to the end.
+  const lines = [
+    ['P50', lead.p50],
+    ['P90', lead.p90],
+    ['P95', lead.p95],
+  ].map(([name, s]) => ({ name, at: Math.min(Math.max(x(s), pad.l), pad.l + w) }));
+  let free = pad.l;
+  for (const m of lines) free = (m.left = Math.max(m.at - 14, free)) + 30;
+  let edge = pad.l + w - 26;
+  for (const m of [...lines].reverse()) edge = (m.left = Math.min(m.left, edge)) - 30;
+  const marks = lines
+    .map((m) => `<line x1="${m.at.toFixed(1)}" y1="${pad.t - 4}" x2="${m.at.toFixed(1)}" y2="${pad.t + h}" class="st-pace"/><text x="${m.left.toFixed(1)}" y="${pad.t - 9}">${m.name}</text>`)
+    .join('');
+  const last = step * counts.length;
+  const ticks =
+    [0, 0.5, 1]
+      .map((k) => `<text x="${(pad.l + k * last).toFixed(1)}" y="${height - 5}" text-anchor="${k === 0 ? 'start' : k === 1 && !over ? 'end' : 'middle'}">${secs(from + k * each * counts.length)}</text>`)
+      .join('') + (over ? `<text x="${pad.l + w}" y="${(pad.t + h - (over / most) * h - 4).toFixed(1)}" text-anchor="end">${t('넘음 {n}', { n: over })}</text>` : '');
+  return `<svg class="st-chart" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="${t('리드타임 분포')}">
+    <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l + w}" y2="${pad.t}" class="st-grid"/><text x="${pad.l - 6}" y="${pad.t + 4}" text-anchor="end">${most}</text>
+    ${bars}<line x1="${pad.l}" y1="${pad.t + h}" x2="${pad.l + w}" y2="${pad.t + h}" class="st-axis"/>${marks}${ticks}</svg>`;
+}
+
+// What a part's time went on, as one bar with its key.
+function spentBar(lead) {
+  const total = SPENT.reduce((s, [k]) => s + lead[k], 0);
+  if (!(total > 0)) return '';
+  const share = (k) => lead[k] / total;
+  return `<div class="st-bar st-spent">${SPENT.filter(([k]) => lead[k] > 0)
+    .map(([k, label, color]) => `<span style="width:${(share(k) * 100).toFixed(2)}%;background:${color}" title="${label} ${pct(share(k))} · ${secs(lead[k])}">${share(k) >= 0.08 ? pct(share(k)) : ''}</span>`)
+    .join('')}</div><div class="tl-legend">${SPENT.map(([k, label, color]) => `<span><i style="background:${color}"></i>${label} ${secs(lead[k])}</span>`).join('')}</div>`;
+}
+
+// What stood at each piece of the flow over the run, the fullest first.
+function heldTable(flow, escapeHtml) {
+  const rows = (flow.held ?? []).filter((h) => h.most > 0).sort((a, b) => b.full - a.full || b.mean - a.mean);
+  if (!rows.length) return '';
+  return `<section><h3>${t('대기 재공')} <span class="muted">· ${t('가득 찬 시간이 길면 앞 공정이 막힙니다')}</span></h3><table class="st-table"><thead><tr><th>${t('위치')}</th><th title="${t('작업 중인 부품도 셉니다')}">${t('평균')}</th><th title="${t('작업 중인 부품도 셉니다')}">${t('최대')}</th><th title="${t('다 됐지만 AMR·사람·로봇이나 다음 자리를 기다리는 부품 (평균). 많으면 운반이 모자랍니다')}">${t('운반 대기')}</th><th title="${t('스테이션은 작업 자리를 뺀 앞쪽 대기 자리입니다')}">${t('대기 자리')}</th><th>${t('가득 찬 시간')}</th></tr></thead><tbody>${rows
+    .map((h) => `<tr><td>${escapeHtml(tr(h.name))}</td><td>${h.mean.toFixed(1)}</td><td>${h.most}</td><td>${h.leaving > 0.005 ? h.leaving.toFixed(1) : '—'}</td><td>${h.capacity || '—'}</td><td>${pct(h.full)}</td></tr>`)
+    .join('')}</tbody></table></section>`;
+}
+
+// The power the line drew, what it cost and gave off, and who drew most.
+function powerCards(flow, escapeHtml) {
+  const p = flow.power;
+  if (!p) return '';
+  const kwh = (x) => `${x >= 100 ? Math.round(x).toLocaleString('ko-KR') : x.toFixed(x >= 1 ? 1 : 3)} kWh`;
+  const cards = [
+    [t('전력량'), `${kwh(p.kwh)} (${t('평균')} ${p.mean_kw.toFixed(1)} kW)`],
+    [t('개당 전력'), p.per_part != null ? kwh(p.per_part) : '—'],
+    [t('전기 요금'), t('{n}원', { n: Math.round(p.cost).toLocaleString('ko-KR') })],
+    [t('CO₂ 배출'), `${p.carbon.toFixed(1)} kg${p.carbon_per_part != null ? ` (${t('개당')} ${p.carbon_per_part.toFixed(3)} kg)` : ''}`],
+    [t('가장 많이 쓴 곳'), (p.by ?? []).slice(0, 3).map((x) => `${tr(x.name)} ${pct(p.kwh > 0 ? x.kwh / p.kwh : 0)}`).join(', ')],
+  ];
+  return `<section><h3>${t('전력')} <span class="muted">· ${t('{tariff}원/kWh, {factor} kgCO₂/kWh', { tariff: p.tariff, factor: p.factor })}</span></h3><div class="st-cards">${cards
+    .map(([k, v]) => `<div><span>${escapeHtml(k)}</span><b class="num">${escapeHtml(v)}</b></div>`)
+    .join('')}</div></section>`;
+}
+
+// What a process flow's run was like, past its counts: how long parts took
+// and on what, where they stood, and the power drawn.
+export function flowSections(flow, escapeHtml) {
+  if (!flowed(flow)) return '';
+  const lead = flow.lead;
+  const times = lead
+    ? `<div class="st-cols"><section><h3>${t('리드타임 분포')} <span class="muted">· P50 ${secs(lead.p50)} · P90 ${secs(lead.p90)} · P95 ${secs(lead.p95)}</span></h3>${leadChart(lead)}</section>
+      <section><h3>${t('부품 하나의 시간')} <span class="muted">· ${t('실제 작업 비율 {pct}', { pct: `${(lead.efficiency * 100).toFixed(1)}%` })}</span></h3>${spentBar(lead)}</section></div>`
+    : '';
+  return `${times}${heldTable(flow, escapeHtml)}${powerCards(flow, escapeHtml)}`;
+}
+
+// A figure over the run, a stretch at a time, settling: what is before
+// `warmup` shaded, the mean of the rest across it.
+export function settleChart(values, each, warmup, { width = 520, height = 130 } = {}) {
+  if (!values || values.length < 2) return '';
+  const pad = { l: 40, r: 10, t: 10, b: 20 };
+  const w = width - pad.l - pad.r;
+  const h = height - pad.t - pad.b;
+  const T = values.length * each;
+  const top = Math.max(1e-9, ...values);
+  const x = (s) => pad.l + (s / T) * w;
+  const y = (v) => pad.t + h - (v / top) * h;
+  const at = (i) => (i + 0.5) * each;
+  const line = values.map((v, i) => `${i ? 'L' : 'M'}${x(at(i)).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const rest = warmup == null ? [] : values.filter((_, i) => i * each >= warmup - 1e-6);
+  const mean = rest.length ? rest.reduce((s, v) => s + v, 0) / rest.length : null;
+  const shade = warmup > 0 ? `<rect x="${pad.l}" y="${pad.t}" width="${(x(warmup) - pad.l).toFixed(1)}" height="${h}" class="st-shade"/>` : '';
+  const level = mean != null ? `<line x1="${x(warmup || 0).toFixed(1)}" y1="${y(mean).toFixed(1)}" x2="${pad.l + w}" y2="${y(mean).toFixed(1)}" class="st-pace"/>` : '';
+  const n = (v) => (v >= 100 ? Math.round(v) : Number(v.toFixed(1)));
+  const over = values
+    .map((v, i) => `<rect x="${x(i * each).toFixed(1)}" y="${pad.t}" width="${(w / values.length).toFixed(1)}" height="${h}" fill="transparent"><title>${t('{n}분', { n: Number((at(i) / 60).toFixed(1)) })}: ${n(v)}</title></rect>`)
+    .join('');
+  const hours = T >= 7200;
+  const ticks = [0, 0.25, 0.5, 0.75, 1]
+    .map((k) => `<text x="${pad.l + k * w}" y="${height - 5}" text-anchor="${k === 1 ? 'end' : 'middle'}">${hours ? t('{n}시간', { n: Number(((k * T) / 3600).toFixed(1)) }) : t('{n}분', { n: Math.round((k * T) / 60) })}</text>`)
+    .join('');
+  return `<svg class="st-chart" viewBox="0 0 ${width} ${height}" width="100%" role="img">${shade}<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l + w}" y2="${pad.t}" class="st-grid"/><text x="${pad.l - 6}" y="${pad.t + 4}" text-anchor="end">${n(top)}</text><text x="${pad.l - 6}" y="${pad.t + h}" text-anchor="end">0</text><line x1="${pad.l}" y1="${pad.t + h}" x2="${pad.l + w}" y2="${pad.t + h}" class="st-axis"/>${level}<path d="${line}" class="st-line"/>${ticks}${over}</svg>`;
 }
 
 // A process flow over time: its parts in process, and parts out an hour
@@ -218,7 +370,7 @@ export function costCards(flow, escapeHtml) {
   const won = (x) => t('{n}원', { n: (Math.round(x) || 0).toLocaleString('ko-KR') });
   const cards = [
     [t('투자비'), t('{n}만원', { n: Math.round(c.investment).toLocaleString('ko-KR') })],
-    [t('시간당 비용'), t('{total} (감가 {writeOff} + 인건비 {wages})', { total: won(c.per_hour), writeOff: won(c.write_off), wages: won(c.wages) })],
+    [t('시간당 비용'), c.power > 0 ? t('{total} (감가 {writeOff} + 인건비 {wages} + 전기 {power})', { total: won(c.per_hour), writeOff: won(c.write_off), wages: won(c.wages), power: won(c.power) }) : t('{total} (감가 {writeOff} + 인건비 {wages})', { total: won(c.per_hour), writeOff: won(c.write_off), wages: won(c.wages) })],
     [t('개당 원가'), c.per_part != null ? won(c.per_part) : '—'],
     [t('회수 기간'), c.payback != null ? t('{n}년', { n: c.payback.toFixed(1) }) : c.margin ? t('벌어 오는 돈이 인건비보다 적음') : t('부품당 이익을 넣으면')],
   ];
@@ -282,6 +434,25 @@ export function csv(d, activities, flow) {
           row(t('리드타임 평균 (s)'), flow.lead_mean != null ? flow.lead_mean.toFixed(2) : ''),
           row(t('리드타임 최소 (s)'), flow.lead_min != null ? flow.lead_min.toFixed(2) : ''),
           row(t('리드타임 최대 (s)'), flow.lead_max != null ? flow.lead_max.toFixed(2) : ''),
+          row(t('평균 WIP'), flow.wip_mean != null ? flow.wip_mean.toFixed(2) : ''),
+          row(t('최대 WIP'), flow.wip_most ?? ''),
+          ...(flow.lead
+            ? [
+                row(t('리드타임 P50 (s)'), flow.lead.p50.toFixed(2)),
+                row(t('리드타임 P90 (s)'), flow.lead.p90.toFixed(2)),
+                row(t('리드타임 P95 (s)'), flow.lead.p95.toFixed(2)),
+                ...SPENT.map(([k, label]) => row(t('개당 {what} (s)', { what: label }), flow.lead[k].toFixed(2))),
+                row(t('실제 작업 비율 (%)'), (flow.lead.efficiency * 100).toFixed(2)),
+              ]
+            : []),
+          ...(flow.power
+            ? [
+                row(t('전력량 (kWh)'), flow.power.kwh.toFixed(3)),
+                row(t('개당 전력 (kWh)'), flow.power.per_part != null ? flow.power.per_part.toFixed(4) : ''),
+                row(t('전기 요금 (원)'), flow.power.cost.toFixed(0)),
+                row(t('CO₂ 배출 (kg)'), flow.power.carbon.toFixed(3)),
+              ]
+            : []),
           row(t('불량 (개)'), flow.scrapped ?? 0),
           ...(flow.cost && (flow.cost.investment || flow.cost.wages)
             ? [
@@ -304,6 +475,10 @@ export function csv(d, activities, flow) {
           ...(flow.stations ?? []).map((s) =>
             row(tr(s.name), (s.oee * 100).toFixed(1), (s.availability * 100).toFixed(1), (s.performance * 100).toFixed(1), (s.quality * 100).toFixed(1), s.good, s.bad),
           ),
+          '',
+          row(t('대기 재공'), t('평균'), t('최대'), t('운반 대기'), t('대기 자리'), t('가득 찬 시간 (%)')),
+          ...(flow.held ?? []).map((h) => row(tr(h.name), h.mean.toFixed(3), h.most, h.leaving.toFixed(3), h.capacity || '', (h.full * 100).toFixed(1))),
+          ...(flow.power ? ['', row(t('전력 사용처'), 'kWh'), ...flow.power.by.map((x) => row(tr(x.name), x.kwh.toFixed(3)))] : []),
         ]
       : []),
     '',
@@ -366,6 +541,11 @@ export function reportHtml(d, activities, escapeHtml, title, flow) {
   table { border-collapse: collapse; width: 100%; } th, td { border-bottom: 1px solid #e3e7ec; padding: 4px 6px; text-align: left; }
   td small { color: #6b7380; }
   .st-top td { font-weight: 600; }
+  .st-column { fill: #2f7de1; }
+  .st-cols section { margin-top: 14px; } section h3 { font-size: 15px; margin: 22px 0 8px; }
+  .st-cards { display: flex; flex-wrap: wrap; gap: 10px; }
+  .st-cards div { border: 1px solid #d8dde4; border-radius: 6px; padding: 6px 12px; } .st-cards span { display: block; color: #6b7380; font-size: 12px; }
+  .tl-legend { display: flex; gap: 14px; margin-top: 6px; font-size: 12px; } .tl-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .st-tag { font-size: 11px; color: #b4441f; border: 1px solid #b4441f; border-radius: 3px; padding: 0 4px; }
   .print { position: fixed; top: 16px; right: 24px; padding: 6px 14px; }
   @media print { .print { display: none; } body { margin: 10mm; } h2 { break-after: avoid; } tr { break-inside: avoid; } }
@@ -380,8 +560,9 @@ export function reportHtml(d, activities, escapeHtml, title, flow) {
 ${stateChart(f, activities, escapeHtml)}
 <div class="legend">${legend}</div>
 <h2>${t('누적 완성 수')}</h2>
-${throughputChart(f, { width: 680, height: 200 })}
+${throughputChart(f, flow, { width: 680, height: 200 })}
 <p class="muted">${t('점선: 처음부터 지금까지의 평균 속도')}</p>
+${flowSections(flow, escapeHtml)}
 <h2>${t('작업·막힘·대기')}</h2>
 ${laneTable(f, escapeHtml)}
 ${oeeTable(flow, escapeHtml).replace('<section><h3>', '<h2>').replace('</h3>', '</h2>').replace('</section>', '')}

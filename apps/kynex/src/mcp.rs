@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 const DEFAULT_URL: &str = "http://127.0.0.1:8090";
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a tool waits for a study to end, before it says how far it is.
+const STUDY_WAIT: Duration = Duration::from_secs(50);
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
 
 /// Ops blocked from `kynex_op` unless `--allow-unsafe` is explicitly passed,
@@ -44,7 +46,10 @@ equipment items, process-flow components, and KPIs. \
 Use `list_templates` to discover equipment keys and parameter ranges before \
 calling `place_equipment`. Use `link_flow` and `set_rework_route` to wire \
 process flows, `run_flow` / `set_speed` to run simulations, and `get_timeline` \
-/ `get_contacts` / `compare_scenarios` to inspect bottlenecks, OEE, and collisions.";
+/ `get_contacts` / `compare_scenarios` to inspect bottlenecks, OEE, and collisions. \
+Use `run_study` to find the warm-up time, what is most worth improving, or the best \
+settings together, and `fit_times` to turn measured times into a distribution. Differences \
+come with a 95% interval: do not call one an improvement unless it is marked `sure`.";
 
 /// CLI entrypoint for `kynex mcp ...`.
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -727,28 +732,35 @@ impl McpServer {
                 if run_now {
                     let hours = a.get("hours").and_then(Value::as_f64).unwrap_or(1.0);
                     let reps = a.get("reps").and_then(Value::as_u64).unwrap_or(1);
+                    let percent = a
+                        .get("precision_percent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let begun = self.studies_begun()?;
                     let started = self.client.post_op(&json!({
                         "op": "scenario",
                         "action": "run",
                         "seconds": (hours * 3600.0).clamp(60.0, 86400.0),
-                        "reps": reps.clamp(1, 50)
+                        "reps": reps.clamp(1, 50),
+                        "precision": percent / 100.0
                     }))?;
                     if started.get("ok") == Some(&Value::Bool(false)) {
                         return Ok(started);
                     }
-                    let deadline = std::time::Instant::now() + HTTP_TIMEOUT;
-                    loop {
-                        let scenarios = self.client.get_json("/api/v1/state/scenarios")?;
-                        if scenarios.get("comparing").and_then(Value::as_bool) != Some(true)
-                            || std::time::Instant::now() >= deadline
-                        {
-                            return Ok(json!({ "ok": true, "scenarios": scenarios }));
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    let (scenarios, done) = self.when_studied(begun + 1)?;
+                    return Ok(json!({ "ok": true, "finished": done, "scenarios": scenarios }));
                 }
                 let scenarios = self.client.get_json("/api/v1/state/scenarios")?;
                 Ok(json!({ "ok": true, "scenarios": scenarios }))
+            }
+            "run_study" => self.tool_run_study(a),
+            "fit_times" => {
+                let times = a
+                    .get("times")
+                    .and_then(Value::as_array)
+                    .ok_or("missing required array argument 'times'")?;
+                self.client
+                    .post_op(&json!({ "op": "fit_times", "times": times }))
             }
             "kynex_op" => {
                 let req = obj_arg(a.get("request"))?;
@@ -768,6 +780,96 @@ impl McpServer {
             }
             other => Err(format!("unknown tool: {other}")),
         }
+    }
+
+    /// How many comparisons and studies have been begun.
+    fn studies_begun(&self) -> Result<u64, String> {
+        let state = self.client.get_json("/api/v1/state/scenarios")?;
+        Ok(state["begun"].as_u64().unwrap_or(0))
+    }
+
+    /// The scenarios' state once the `begun`th comparison or study has
+    /// ended, or after [`STUDY_WAIT`]; and whether it had.
+    fn when_studied(&self, begun: u64) -> Result<(Value, bool), String> {
+        let deadline = std::time::Instant::now() + STUDY_WAIT;
+        loop {
+            let state = self.client.get_json("/api/v1/state/scenarios")?;
+            let running = |key: &str| match state.get(key) {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().unwrap_or(true),
+            };
+            // Not the state from before it began.
+            let done = state["begun"].as_u64().is_none_or(|n| n >= begun)
+                && !["comparing", "sweeping", "studying"]
+                    .into_iter()
+                    .any(running);
+            if done || std::time::Instant::now() >= deadline {
+                return Ok((state, done));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Runs a study of the cell as it stands and waits for its answer.
+    fn tool_run_study(&self, a: &Value) -> Result<Value, String> {
+        let answer = |state: &Value, done: bool| {
+            if done {
+                json!({ "ok": true, "finished": true, "studied": state["studied"] })
+            } else {
+                json!({
+                    "ok": true, "finished": false, "progress_percent": state["progress"],
+                    "next": "call run_study with study \"result\" to wait for the rest, or \"stop\"",
+                })
+            }
+        };
+        let study = match req_str(a, "study")? {
+            "result" => {
+                let (state, done) = self.when_studied(0)?;
+                return Ok(answer(&state, done));
+            }
+            "stop" => {
+                return self
+                    .client
+                    .post_op(&json!({ "op": "scenario", "action": "stop" }));
+            }
+            "optimize" => "optimise",
+            study => study,
+        };
+        let number = |key: &str| a.get(key).and_then(Value::as_f64);
+        let mut request = json!({
+            "op": "scenario",
+            "action": "study",
+            "study": study,
+            "seconds": (number("hours").unwrap_or(1.0) * 3600.0).clamp(60.0, 86400.0),
+            "reps": a.get("reps").and_then(Value::as_u64).unwrap_or(5).clamp(2, 50),
+            "by": number("by_percent").unwrap_or(10.0) / 100.0,
+            "goal": a.get("goal").and_then(Value::as_str).unwrap_or("rate"),
+            "least_rate": number("least_rate").unwrap_or(0.0),
+            "tries": a.get("tries").and_then(Value::as_u64).unwrap_or(60),
+        });
+        if let Some(vary) = a.get("vary").and_then(Value::as_array) {
+            let cell = self.client.get_json("/api/v1/state/cell")?;
+            let lib = self.client.get_json("/api/v1/state/library").ok();
+            request["vary"] = vary
+                .iter()
+                .map(|v| {
+                    let c = find_component_in(&cell, lib.as_ref(), req_str(v, "component")?)?;
+                    Ok(json!({
+                        "object": c["object"], "prop": req_str(v, "prop")?,
+                        "from": req_f64(v, "from")?, "to": req_f64(v, "to")?,
+                        "step": req_f64(v, "step")?,
+                    }))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+                .into();
+        }
+        let begun = self.studies_begun()?;
+        let started = self.client.post_op(&request)?;
+        if started.get("ok") == Some(&Value::Bool(false)) {
+            return Ok(started);
+        }
+        let (state, done) = self.when_studied(begun + 1)?;
+        Ok(answer(&state, done))
     }
 
     fn tool_get_state(&self, name_contains: Option<&str>) -> Result<Value, String> {
@@ -1307,8 +1409,52 @@ fn tool_defs() -> Value {
                     "save_name": { "type": "string", "description": "Optional name to snapshot the current configuration before comparing." },
                     "run": { "type": "boolean", "description": "Whether to start comparing saved scenarios (default true)." },
                     "hours": { "type": "number", "description": "Simulation duration per scenario in hours (default 1)." },
-                    "reps": { "type": "integer", "description": "Replications per scenario for 95% CI (default 1)." }
+                    "reps": { "type": "integer", "description": "Replications per scenario for 95% CI (default 1; use 5 or more to tell scenarios apart)." },
+                    "precision_percent": { "type": "number", "description": "Instead of a fixed number of replications: repeat until parts per hour is known to within this many percent (e.g. 2)." }
                 }
+            }
+        },
+        {
+            "name": "run_study",
+            "description": "Study the current configuration by running it many times. warmup: how long it takes to settle and how long to run. sensitivity: improve each setting a little, one at a time, ranked by the gain in parts per hour. optimize: the best of several settings together. Waits up to 50 s; if not finished, call again with study \"result\". Nothing in the project changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "study": { "type": "string", "enum": ["warmup", "sensitivity", "optimize", "result", "stop"] },
+                    "hours": { "type": "number", "description": "Simulated hours per run (default 1)." },
+                    "reps": { "type": "integer", "description": "Runs of each configuration (default 5)." },
+                    "by_percent": { "type": "number", "description": "sensitivity: how much to improve each setting (default 10)." },
+                    "vary": {
+                        "type": "array",
+                        "description": "optimize: the settings to change, each over a range, in the units get_state shows (seconds, counts).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "component": { "type": "string", "description": "Component name or object id." },
+                                "prop": { "type": "string", "description": "e.g. cycle, capacity, mtbf, feed, speed." },
+                                "from": { "type": "number" },
+                                "to": { "type": "number" },
+                                "step": { "type": "number" }
+                            },
+                            "required": ["component", "prop", "from", "to", "step"]
+                        }
+                    },
+                    "goal": { "type": "string", "enum": ["rate", "cost", "lead"], "description": "optimize: most parts per hour (default), lowest cost per part, or shortest lead time." },
+                    "least_rate": { "type": "number", "description": "optimize: parts per hour it must reach (default none)." },
+                    "tries": { "type": "integer", "description": "optimize: the most combinations to run (default 60)." }
+                },
+                "required": ["study"]
+            }
+        },
+        {
+            "name": "fit_times",
+            "description": "Find which distribution measured times (seconds) fit best. Returns fits, best first, each with dist (the number for the `dist` prop), mean (for `cycle` or `feed`), spread (for `spread`) and whether it fits well (`good`). Changes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "times": { "type": "array", "items": { "type": "number" }, "description": "At least 5 measured times in seconds." }
+                },
+                "required": ["times"]
             }
         },
         {
@@ -1762,7 +1908,7 @@ mod tests {
         assert!(cell_text.contains("Press A"), "{cell_text}");
         assert_eq!(
             responses[3]["result"]["tools"].as_array().unwrap().len(),
-            16
+            18
         );
 
         let state_payload: Value = serde_json::from_str(

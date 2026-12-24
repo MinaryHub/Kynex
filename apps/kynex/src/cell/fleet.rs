@@ -18,8 +18,19 @@
 //! the sender, loads (`LOAD` seconds), drives to the stop nearest where the
 //! part goes, and unloads there.
 
+use super::events::EPS;
 use super::flow::Place;
 use super::*;
+
+/// Where people come up to something, and how much room it takes.
+#[derive(Clone, Debug)]
+pub struct Stand {
+    /// Where one stands at it, and the middle of its top, faced from there.
+    spot: Option<DVec3>,
+    toward: Option<DVec3>,
+    /// The box around it and all below it.
+    around: Option<(DVec3, DVec3)>,
+}
 
 /// Seconds to load or unload a part at a stop.
 pub const LOAD: f64 = 5.0;
@@ -50,6 +61,9 @@ pub const MOST_LANES: usize = 4;
 /// The share of a full charge under which an AMR takes no more jobs and,
 /// once free, goes to charge.
 pub const LOW: f64 = 0.2;
+
+/// How full an AMR charges before it is free again.
+pub(super) const CHARGED: f64 = 0.95;
 
 /// A part to carry, and how far it has got.
 /// A part for a robot to carry: the part, where it is, where it goes, the
@@ -93,6 +107,110 @@ pub enum Phase {
     Carrying,
     /// Being unloaded, until then.
     Unloading(f64),
+}
+
+/// Turned no more than this at a stop, an AMR goes straight on through,
+/// radians (a degree).
+const STRAIGHT: f64 = 0.0175;
+
+/// The stops AMR `me` goes straight on through to and holds already, past
+/// the one its first leg goes to if it is on its way there, and how far
+/// each is from the one before.
+pub(super) fn ahead<'a>(
+    r: &'a Rover,
+    me: u64,
+    holds: &'a BTreeMap<u64, u64>,
+    places: &'a BTreeMap<u64, (DVec3, f64)>,
+) -> impl Iterator<Item = (u64, f64)> + 'a {
+    straight_on(r, places).take_while(move |(s, _)| holds.get(s) == Some(&me))
+}
+
+/// The stops AMR `r` would go straight on through to, past the one its
+/// first leg goes to if it is on its way there, and how far each is from the
+/// one before: up to where it must turn, or its last.
+fn straight_on<'a>(
+    r: &'a Rover,
+    places: &'a BTreeMap<u64, (DVec3, f64)>,
+) -> impl Iterator<Item = (u64, f64)> + 'a {
+    let place = |s: &u64| places.get(s).map(|p| p.0.truncate());
+    let (mut at, mut yaw) = (r.at.truncate(), r.yaw);
+    let mut legs = r.legs.iter();
+    if let Some(Leg::Via(s)) = r.legs.first() {
+        legs.next();
+        if let Some(p) = place(s) {
+            if p.distance(at) > 1e-3 {
+                let way = p - at;
+                yaw = way.y.atan2(way.x);
+            }
+            at = p;
+        }
+    }
+    std::iter::from_fn(move || {
+        let stop = match legs.next()? {
+            Leg::Turn(to) if turn_between(yaw, *to).abs() <= STRAIGHT => {
+                yaw = *to;
+                match legs.next()? {
+                    Leg::Via(s) => *s,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let p = place(&stop)?;
+        let far = p.distance(at);
+        at = p;
+        Some((stop, far))
+    })
+}
+
+/// An AMR on its way to the stop its first leg goes to.
+pub(super) struct Way {
+    /// Where that leg ends, how far it is, and in how long it is there.
+    pub end: DVec3,
+    pub leg: f64,
+    pub leg_in: f64,
+    /// How it goes, to stand at the last stop it holds straight on.
+    pub motion: motion::Motion,
+    /// The stop after those, if it could go straight on through to it; and
+    /// in how long it must know whether it may: when it would have to begin
+    /// to brake.
+    pub asks: Option<u64>,
+    pub ask_in: f64,
+}
+
+impl Way {
+    pub fn of(
+        c: &Component,
+        r: &Rover,
+        holds: &BTreeMap<u64, u64>,
+        places: &BTreeMap<u64, (DVec3, f64)>,
+    ) -> Self {
+        let end = match r.legs.first() {
+            Some(Leg::Via(s)) => places.get(s).map_or(r.at, |p| p.0),
+            _ => r.at,
+        };
+        let end = DVec3::new(end.x, end.y, r.at.z);
+        let leg = end.distance(r.at);
+        let mine: Vec<(u64, f64)> = ahead(r, c.object, holds, places).collect();
+        let motion = motion::Motion {
+            v: r.v,
+            top: c.props.speed.max(0.01),
+            accel: c.props.accel,
+            to: leg + mine.iter().map(|m| m.1).sum::<f64>(),
+        };
+        Self {
+            end,
+            leg,
+            leg_in: motion.reaches(leg),
+            // At speed at once, it stops as it likes: it asks for the next
+            // stop when it is at this one, as it always has.
+            asks: (motion.accel > 0.0)
+                .then(|| straight_on(r, places).nth(mine.len()).map(|s| s.0))
+                .flatten(),
+            ask_in: motion.brakes_in(),
+            motion,
+        }
+    }
 }
 
 impl Cell {
@@ -528,7 +646,7 @@ impl Cell {
                 .filter(|o| (o.from, o.to, o.by) == (j.from, j.to, j.by))
                 .collect();
             let first = same.iter().map(|o| o.since).fold(f64::INFINITY, f64::min);
-            most <= 1 || same.len() >= most || now - first >= c.props.gather
+            most <= 1 || same.len() >= most || now - first >= c.props.gather - EPS
         };
         let mut changed = false;
         while !free.is_empty() && !waiting.is_empty() {
@@ -613,29 +731,62 @@ impl Cell {
             && self.rovers.get(&amr).is_none_or(|r| r.legs.is_empty())
     }
 
+    /// The AMRs that run on a battery, but those following a real one's.
+    fn battery_amrs(&self) -> Vec<Component> {
+        self.components
+            .iter()
+            .filter(|c| c.kind == Kind::Amr && c.props.battery > 0.0 && c.mirror.is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// The stops with a charger.
+    fn chargers(&self) -> Vec<u64> {
+        self.components
+            .iter()
+            .filter(|c| c.kind == Kind::Stop && c.props.charger == 1)
+            .map(|c| c.object)
+            .collect()
+    }
+
+    /// Charges each AMR standing at a charger to charge, over `dt` seconds.
+    pub(super) fn charge(&mut self, doc: &Document, dt: f64) {
+        if self.charging.is_empty() || dt <= 0.0 {
+            return;
+        }
+        let (places, chargers) = (self.stop_places(doc), self.chargers());
+        for c in self.battery_amrs() {
+            if !self.charging.contains(&c.object) {
+                continue;
+            }
+            let Some(r) = self.rover(doc, &c).filter(|r| r.legs.is_empty()) else {
+                continue;
+            };
+            let there = chargers.iter().any(|s| {
+                places
+                    .get(s)
+                    .is_some_and(|(p, _)| p.truncate().distance(r.at.truncate()) < 0.05)
+            });
+            if there {
+                let e = self.energy.entry(c.object).or_insert(1.0);
+                *e = (*e + dt / (c.props.charge.max(0.01) * 60.0)).min(1.0);
+            }
+        }
+    }
+
     /// Looks after the fleet each step: an AMR low on charge (under
     /// [`LOW`]) and free goes to the nearest charger and charges there until
     /// nearly full; and two AMRs each waiting for the stop the other holds
     /// are got apart — one goes round another way if there is one, else
     /// it is said. Returns whether anything changed.
-    pub(super) fn fleet_care(&mut self, doc: &Document, dt: f64) -> bool {
+    pub(super) fn fleet_care(&mut self, doc: &Document) -> bool {
         let mut changed = false;
         let places = self.stop_places(doc);
         if self.flow_on {
             self.seed_stop_holds(doc, &places);
         }
-        let chargers: Vec<u64> = self
-            .components
-            .iter()
-            .filter(|c| c.kind == Kind::Stop && c.props.charger == 1)
-            .map(|c| c.object)
-            .collect();
-        let amrs: Vec<Component> = self
-            .components
-            .iter()
-            .filter(|c| c.kind == Kind::Amr && c.props.battery > 0.0 && c.mirror.is_none())
-            .cloned()
-            .collect();
+        let chargers = self.chargers();
+        let amrs = self.battery_amrs();
         for c in amrs {
             let Some(r) = self.rover(doc, &c) else {
                 continue;
@@ -649,10 +800,7 @@ impl Cell {
                     .is_some_and(|(p, _)| p.truncate().distance(r.at.truncate()) < 0.05)
             });
             if idle && at_charger.is_some() && self.charging.contains(&c.object) {
-                let charge_min = c.props.charge.max(0.01);
-                let e = self.energy.entry(c.object).or_insert(1.0);
-                *e = (*e + dt / (charge_min * 60.0)).min(1.0);
-                if *e >= 0.95 {
+                if e >= CHARGED - EPS {
                     self.charging.remove(&c.object);
                     changed = true;
                 }
@@ -938,7 +1086,36 @@ impl Cell {
 
     /// Where a person stands to work at, or hand a part to, component
     /// `object`: in front of it, on the floor.
-    fn spot(doc: &Document, c: &Component) -> Option<DVec3> {
+    fn spot(&self, doc: &Document, c: &Component) -> Option<DVec3> {
+        self.stands(doc, c.object, |s| s.spot).flatten()
+    }
+
+    /// Where component `object` is come up to and how much room it takes,
+    /// worked out once for the scene as it is: each looks through all of it.
+    fn stands<T>(&self, doc: &Document, object: u64, of: impl Fn(&Stand) -> T) -> Option<T> {
+        let c = self.components.iter().find(|c| c.object == object)?;
+        let mut seen = self.stands.borrow_mut();
+        if seen.0 != doc.version() {
+            *seen = (doc.version(), BTreeMap::new());
+        }
+        let stand = seen.1.entry(object).or_insert_with(|| Stand {
+            spot: Self::spot_of(doc, c),
+            toward: Self::dock(doc, c).map(|d| d.0),
+            around: Self::around(doc, object),
+        });
+        Some(of(stand))
+    }
+
+    /// The box around component `object` and all below it.
+    fn around(doc: &Document, object: u64) -> Option<(DVec3, DVec3)> {
+        let id = id_of(doc, object)?;
+        doc.objects()
+            .filter(|(o, _)| *o == id || is_below(doc, *o, id))
+            .filter_map(|(o, _)| bounds(doc, o))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    fn spot_of(doc: &Document, c: &Component) -> Option<DVec3> {
         let (top, _, across) = Self::dock(doc, c)?;
         let id = id_of(doc, c.object)?;
         let depth = doc
@@ -1025,21 +1202,10 @@ impl Cell {
             ) {
                 continue;
             }
-            let Some(id) = id_of(doc, c.object) else {
+            let Some((lo, hi)) = self.stands(doc, c.object, |s| s.around).flatten() else {
                 continue;
             };
-            let mut lo = DVec3::splat(f64::INFINITY);
-            let mut hi = DVec3::splat(f64::NEG_INFINITY);
-            for (o, _) in doc
-                .objects()
-                .filter(|(o, _)| *o == id || is_below(doc, *o, id))
-            {
-                if let Some((a, b)) = bounds(doc, o) {
-                    lo = lo.min(a);
-                    hi = hi.max(b);
-                }
-            }
-            if !lo.is_finite() || lo.z > 1.9 || hi.z < 0.15 {
+            if lo.z > 1.9 || hi.z < 0.15 {
                 continue;
             }
             let r = [lo.x - PAD, lo.y - PAD, hi.x + PAD, hi.y + PAD];
@@ -1085,7 +1251,7 @@ impl Cell {
     /// if anyone was free.
     pub(super) fn call_operator(&mut self, doc: &Document, object: u64) -> Option<u64> {
         let c = self.components.iter().find(|c| c.object == object)?.clone();
-        let spot = Self::spot(doc, &c)?;
+        let spot = self.spot(doc, &c)?;
         let who = self
             .free_operators_for(Some(object))
             .into_iter()
@@ -1098,7 +1264,7 @@ impl Cell {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))?
             .0;
-        let toward = Self::dock(doc, &c)?.0;
+        let toward = self.stands(doc, object, |s| s.toward).flatten()?;
         self.walk(doc, who, spot, toward)?;
         Some(who)
     }
@@ -1111,8 +1277,11 @@ impl Cell {
             .find(|c| c.object == object)
             .cloned()
             .ok_or("no such component")?;
-        let spot = Self::spot(doc, &c).ok_or("no place to stand")?;
-        let toward = Self::dock(doc, &c).ok_or("no place to stand")?.0;
+        let spot = self.spot(doc, &c).ok_or("no place to stand")?;
+        let toward = self
+            .stands(doc, object, |s| s.toward)
+            .flatten()
+            .ok_or("no place to stand")?;
         self.walk(doc, who, spot, toward).ok_or("no such person")?;
         Ok(())
     }
@@ -1431,7 +1600,7 @@ impl Cell {
                         .iter()
                         .find(|c| c.object == job.from)
                         .cloned();
-                    let Some(spot) = near.as_ref().and_then(|c| Self::spot(doc, c)) else {
+                    let Some(spot) = near.as_ref().and_then(|c| self.spot(doc, c)) else {
                         continue;
                     };
                     let who = self
@@ -1475,7 +1644,7 @@ impl Cell {
                 Phase::Fetching if idle(self, job.amr.unwrap()) => {
                     Phase::Loading(now + if hand { HAND } else { load_sec })
                 }
-                Phase::Loading(until) if now >= until => {
+                Phase::Loading(until) if now >= until - EPS => {
                     if let Some(i) = self.part_index(job.part) {
                         self.parts[i].flow = Some(Place::Riding {
                             amr: job.amr.unwrap(),
@@ -1518,7 +1687,7 @@ impl Cell {
                 Phase::Carrying if idle(self, job.amr.unwrap()) => {
                     Phase::Unloading(now + if hand { HAND } else { load_sec })
                 }
-                Phase::Unloading(until) if now >= until => {
+                Phase::Unloading(until) if now >= until - EPS => {
                     // Handed over: arrived where it goes, as a part carried
                     // straight there would.
                     if let Some(i) = self.part_index(job.part) {
